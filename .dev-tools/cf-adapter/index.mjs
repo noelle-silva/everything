@@ -525,20 +525,25 @@ async function ensureNodeModulesCached(worktree, depsStore, depsDir, env) {
   await fsp.writeFile(stampPath, `${lockHash}\n`, 'utf8')
 }
 
+const DEPS_STORE_RELATIVE_DIRS = [
+  'npm',
+  'nm-cache',
+  path.join('go', 'pkg', 'mod'),
+  path.join('go', 'build-cache'),
+  'cargo',
+]
+
+async function ensureDepsLayout(depsDir, depsStore) {
+  for (const dir of [depsDir, ...DEPS_STORE_RELATIVE_DIRS.map(rel => path.join(depsStore, rel))]) {
+    await fsp.mkdir(dir, { recursive: true })
+  }
+}
+
 async function cmdDeps() {
   const worktree = requireEnv('EUCLI_CF_WORKTREE')
   const depsDir = requireEnv('EUCLI_CF_DEPS_DIR')
   const depsStore = requireEnv('EUCLI_CF_DEPS_STORE')
-  for (const dir of [
-    depsDir,
-    path.join(depsStore, 'npm'),
-    path.join(depsStore, 'nm-cache'),
-    path.join(depsStore, 'go', 'pkg', 'mod'),
-    path.join(depsStore, 'go', 'build-cache'),
-    path.join(depsStore, 'cargo'),
-  ]) {
-    await fsp.mkdir(dir, { recursive: true })
-  }
+  await ensureDepsLayout(depsDir, depsStore)
 
   const env = toolchainEnv(depsStore)
   await ensureNodeModulesCached(worktree, depsStore, depsDir, env)
@@ -654,6 +659,88 @@ async function cmdBuild() {
     return {
       packageDir,
       executable: path.join(packageDir, entryExe),
+    }
+  } finally {
+    await cleanupWorktreeIntermediates(worktree)
+    restoreIdenticalLineEndings(lineSnap)
+  }
+}
+
+async function cmdPackage() {
+  const worktree = requireEnv('EUCLI_CF_WORKTREE')
+  const buildDir = requireEnv('EUCLI_CF_BUILD_DIR')
+  const depsDir = requireEnv('EUCLI_CF_DEPS_DIR')
+  const depsStore = requireEnv('EUCLI_CF_DEPS_STORE')
+  await ensureDepsLayout(depsDir, depsStore)
+  await ensureNodeModulesCached(worktree, depsStore, depsDir, toolchainEnv(depsStore))
+
+  const releaseCargoTargetDir = path.join(buildDir, 'release-cargo-target')
+  const releaseStageDir = path.join(buildDir, 'release-stage')
+  const releasePackageDir = path.join(releaseStageDir, 'package')
+  const releaseOutDir = path.join(buildDir, 'release-out')
+  const releaseEnv = toolchainEnv(depsStore, releaseCargoTargetDir, { fastVerify: false })
+  const lineSnap = snapshotLineEndingFiles(worktree)
+
+  try {
+    await fsp.mkdir(releaseCargoTargetDir, { recursive: true })
+    await spawnCmd('npm', ['run', 'build:ui'], { cwd: worktree, env: releaseEnv })
+    await spawnCmd('cargo', ['build', '--release', '--manifest-path', path.join('src-tauri', 'Cargo.toml')], {
+      cwd: worktree,
+      env: releaseEnv,
+    })
+
+    const { loadAppConfig, loadV5AppVersion } = await import('../../scripts/lib/v5-app-packaging.mjs')
+    const { validateV5AppWindowsExecutableMetadata } = await import('../../scripts/lib/v5-app-artifact-validation.mjs')
+    const { packZipDirectory } = await import('../../.fast-window-dev-protocol/fast-window-dev-tool.mjs')
+
+    const config = await loadAppConfig()
+    const version = await loadV5AppVersion(config)
+
+    await fsp.rm(releasePackageDir, { recursive: true, force: true })
+    await fsp.rm(releaseOutDir, { recursive: true, force: true })
+    await fsp.mkdir(releasePackageDir, { recursive: true })
+    await fsp.mkdir(releaseOutDir, { recursive: true })
+
+    for (const fileMap of config.profiles.release.files) {
+      const src = resolveMappedSource(worktree, releaseCargoTargetDir, fileMap.from)
+      await copyEntry(src, path.join(releasePackageDir, fileMap.to))
+    }
+
+    const runtimeManifest = {
+      type: config.type,
+      id: config.id,
+      name: config.name,
+      description: config.description,
+      version,
+      package: {
+        windowsExecutable: config.executable,
+        icon: config.icon,
+      },
+      commands: config.commands || [],
+    }
+    await fsp.writeFile(
+      path.join(releasePackageDir, 'fw-app.json'),
+      `${JSON.stringify(runtimeManifest, null, 2)}\n`,
+      'utf8',
+    )
+
+    await validateV5AppWindowsExecutableMetadata(config, 'release', path.join(releasePackageDir, config.executable))
+
+    const zipName = `${config.id}-${version}-windows.zip`
+    const zipPath = path.join(releaseOutDir, zipName)
+    await fsp.rm(zipPath, { force: true })
+    packZipDirectory(releasePackageDir, zipPath)
+    const sha256 = sha256File(zipPath)
+    const sizeBytes = fs.statSync(zipPath).size
+
+    return {
+      appId: config.id,
+      version,
+      zipName,
+      zipPath,
+      sha256,
+      sizeBytes,
+      stageDir: releaseStageDir,
     }
   } finally {
     await cleanupWorktreeIntermediates(worktree)
@@ -977,9 +1064,20 @@ async function main() {
       await cmdTest()
       ok()
       break
+    case 'package':
+      // package 面向 eucli-run 取制品字段：stdout 只写一行裸 JSON，日志全部走 stderr。
+      process.stdout.write(`${JSON.stringify(await cmdPackage())}\n`)
+      break
     default:
       fail(`未知适配器子命令: ${sub || '(空)'}`)
   }
 }
 
-main().catch(err => fail(err?.message || err))
+main().catch(err => {
+  if (process.argv[2] === 'package') {
+    process.stderr.write(`[cf-adapter] package 失败: ${err?.message || err}\n`)
+    process.exitCode = 1
+    return
+  }
+  fail(err?.message || err)
+})
