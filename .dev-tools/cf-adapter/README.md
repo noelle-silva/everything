@@ -21,7 +21,7 @@
 {"appId":"everything","version":"<x.y.z>","zipName":"<zip>","zipPath":"<绝对路径>","sha256":"<64位hex>","sizeBytes":12345,"stageDir":"<绝对路径>"}
 ```
 
-`package` 的路径全部落在当前分支自己的 `EUCLI_CF_BUILD_DIR` 内：`release-cargo-target/`（真实 Release 编译目标目录）、`release-stage/package/`（装配目录）、`release-out/<appId>-<version>-windows.zip`（原始 ZIP）。它复用仓内 `scripts/lib/v5-app-packaging.mjs`、`scripts/lib/v5-app-artifact-validation.mjs` 与 `.fast-window-dev-protocol/fast-window-dev-tool.mjs` 的装配、校验与打包能力，与 `verify` 的快速档位（`fastVerify`）彻底隔离；`finally` 中清理工作树构建中间产物并还原行尾。
+`package` 的路径全部落在当前分支自己的 `EUCLI_CF_BUILD_DIR` 内：`release-cargo-target/`（真实 Release 编译目标目录）、`release-stage/package/`（装配目录）、`release-out/<appId>-<version>-windows.zip`（原始 ZIP）。它复用仓内 `scripts/lib/v5-app-packaging.mjs`、`scripts/lib/v5-app-artifact-validation.mjs` 与 `scripts/lib/v5-app-zip.mjs` 的装配、校验与打包能力，与 `verify` 的快速档位（`fastVerify`）彻底隔离；`finally` 中清理工作树构建中间产物并还原行尾。
 
 ## `run-ephemeral.mjs`（临时分支隔离调度）
 
