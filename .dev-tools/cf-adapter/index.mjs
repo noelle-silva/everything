@@ -216,6 +216,39 @@ function detectOwnCratePrefixes(worktree) {
   return [...prefixes]
 }
 
+async function prunePathSensitiveTauriSeedEntries(targetDir, ownPrefixes) {
+  const profileDir = path.join(targetDir, 'release')
+  const dirPrefixes = ['tauri', ...ownPrefixes].map(prefix => `${prefix.toLowerCase()}-`)
+  const filePrefixes = ownPrefixes.map(prefix => prefix.toLowerCase())
+  const removed = { fingerprintDirs: 0, buildDirs: 0, depFiles: 0 }
+
+  for (const [subDir, counter] of [['.fingerprint', 'fingerprintDirs'], ['build', 'buildDirs']]) {
+    const parentDir = path.join(profileDir, subDir)
+    if (!fs.existsSync(parentDir)) continue
+    for (const entry of await fsp.readdir(parentDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const lower = entry.name.toLowerCase()
+      if (!dirPrefixes.some(prefix => lower.startsWith(prefix))) continue
+      await fsp.rm(path.join(parentDir, entry.name), { recursive: true, force: true })
+      removed[counter] += 1
+    }
+  }
+
+  const depsDir = path.join(profileDir, 'deps')
+  if (fs.existsSync(depsDir)) {
+    for (const entry of await fsp.readdir(depsDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue
+      const lower = entry.name.toLowerCase()
+      if (!lower.endsWith('.d')) continue
+      if (!filePrefixes.some(prefix => lower.startsWith(prefix))) continue
+      await fsp.rm(path.join(depsDir, entry.name), { force: true })
+      removed.depFiles += 1
+    }
+  }
+
+  return removed
+}
+
 async function cloneCargoTargetHardlink(srcRoot, dstRoot, ownPrefixes) {
   await fsp.rm(dstRoot, { recursive: true, force: true })
   await fsp.mkdir(dstRoot, { recursive: true })
@@ -354,10 +387,14 @@ async function maybeCloneVerifySeed(worktree, depsStore, cargoTargetDir, lockFp)
   process.stderr.write('[cf-adapter] 命中仓内 Rust 基线底稿，硬链接克隆至当前分支构建区\n')
   const ownPrefixes = detectOwnCratePrefixes(worktree)
   await cloneCargoTargetHardlink(seedDir, cargoTargetDir, ownPrefixes)
+  const removed = await prunePathSensitiveTauriSeedEntries(cargoTargetDir, ownPrefixes)
+  process.stderr.write(
+    `[cf-adapter] 已剔除克隆底稿中的分支路径敏感条目: fingerprint=${removed.fingerprintDirs} build=${removed.buildDirs} deps=${removed.depFiles}\n`,
+  )
   return { seeded: true, alreadyPopulated: false }
 }
 
-async function maybeSnapshotVerifySeed(depsStore, cargoTargetDir, lockFp) {
+async function maybeSnapshotVerifySeed(worktree, depsStore, cargoTargetDir, lockFp) {
   const seedDir = path.join(depsStore, 'seed-target-verify')
   const metaPath = path.join(depsStore, 'seed-target-verify.meta.json')
   const meta = readSeedMeta(depsStore)
@@ -365,9 +402,14 @@ async function maybeSnapshotVerifySeed(depsStore, cargoTargetDir, lockFp) {
     return false
   }
   const tmpDir = path.join(depsStore, `seed-target-verify.tmp.${process.pid}.${Date.now()}`)
+  const ownPrefixes = detectOwnCratePrefixes(worktree)
   try {
     process.stderr.write('[cf-adapter] 写入仓内 Rust 基线底稿供后续新分支秒级复用\n')
     await runRobocopy(cargoTargetDir, tmpDir, ['/MIR'])
+    const removed = await prunePathSensitiveTauriSeedEntries(tmpDir, ownPrefixes)
+    process.stderr.write(
+      `[cf-adapter] 已剔除基线底稿中的分支路径敏感条目: fingerprint=${removed.fingerprintDirs} build=${removed.buildDirs} deps=${removed.depFiles}\n`,
+    )
     const oldDir = path.join(depsStore, `seed-target-verify.old.${process.pid}.${Date.now()}`)
     if (fs.existsSync(seedDir)) {
       await fsp.rename(seedDir, oldDir).catch(() => fsp.rm(seedDir, { recursive: true, force: true }))
@@ -641,7 +683,7 @@ async function cmdBuild() {
             cwd: mount.appDir,
             env: cargoEnv,
           }).catch(() => {})
-          await maybeSnapshotVerifySeed(depsStore, cargoTargetDir, lockFp)
+          await maybeSnapshotVerifySeed(worktree, depsStore, cargoTargetDir, lockFp)
         }
       }
     })
