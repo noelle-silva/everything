@@ -13,6 +13,10 @@ Fast Window v5 registered app for packaged voidtools Everything search.
 - Each channel validates its own service root and fails fast on runtime path mismatches.
 - Search runs through the packaged `es.exe` against the app-owned global Everything instance.
 
+## 多开
+
+同一台机器同时跑多份互不干扰，见 [launch/README.md](launch/README.md)。开发启动用 `npm run tauri:dev`，前端开发服务器端口按启动配置对齐。
+
 ## Build
 
 ```powershell
