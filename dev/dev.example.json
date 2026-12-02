@@ -1,0 +1,8 @@
+{
+  "$comment": "开发配置示例。复制成 dev.local.json 后按需修改；不写某一项就按仓库默认行为。",
+  "outputs": {
+    "rustTargetDir": "../build-output/everything/rust-target",
+    "packageOutDir": "../build-output/everything/dist",
+    "packageStageDir": "../build-output/everything/stage"
+  }
+}

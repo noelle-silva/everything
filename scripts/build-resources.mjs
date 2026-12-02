@@ -1,26 +1,21 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { LAUNCH_CONFIG_FILE, launchConfigPath } from './lib/launch-config.mjs'
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const appDir = path.resolve(__dirname, '..')
+import { resolveBuildLocations, rootDir } from './lib/build-locations.mjs'
 
 async function copyAssets(target) {
   await fs.rm(path.join(target, 'assets'), { recursive: true, force: true })
   await fs.mkdir(target, { recursive: true })
-  await fs.cp(path.join(appDir, 'assets'), path.join(target, 'assets'), { recursive: true })
+  await fs.cp(path.join(rootDir, 'assets'), path.join(target, 'assets'), { recursive: true })
 }
 
 async function copyVendor(target) {
   await fs.rm(path.join(target, 'vendor'), { recursive: true, force: true })
   await fs.mkdir(target, { recursive: true })
-  await fs.cp(path.join(appDir, 'vendor'), path.join(target, 'vendor'), { recursive: true })
+  await fs.cp(path.join(rootDir, 'vendor'), path.join(target, 'vendor'), { recursive: true })
 }
 
-const targetDir = process.env.CARGO_TARGET_DIR
-  ? path.resolve(process.env.CARGO_TARGET_DIR)
-  : path.join(appDir, 'src-tauri', 'target')
+const targetDir = resolveBuildLocations().rustTargetDir
 
 await copyAssets(path.join(targetDir, 'debug'))
 await copyAssets(path.join(targetDir, 'resources'))
