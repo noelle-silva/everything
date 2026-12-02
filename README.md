@@ -15,15 +15,15 @@ Fast Window v5 registered app for packaged voidtools Everything search.
 
 ## 多开
 
-同一台机器同时跑多份互不干扰，见 [launch/README.md](launch/README.md)。开发启动用 `npm run tauri:dev`，前端开发服务器端口按启动配置对齐。
+同一台机器同时跑多份互不干扰，见 [launch/README.md](launch/README.md)。开发启动用 `pnpm run tauri:dev`，前端开发服务器端口按启动配置对齐。
 
 ## Build
 
 ```powershell
-npm run vendor:check
-npm run build:ui
-npm run build:app
-npm run build:app:dev
+pnpm run vendor:check
+pnpm run build:ui
+pnpm run build:app
+pnpm run build:app:dev
 ```
 
 ## Registration
@@ -43,9 +43,9 @@ dist-app/v5-windows-dev/package/everything.exe
 ## Verification
 
 ```powershell
-npm run vendor:check
-npm run smoke:runtime
+pnpm run vendor:check
+pnpm run smoke:runtime
 cd backend-go; go test ./...
-npm exec -- tsc --noEmit
+pnpm exec tsc --noEmit
 cargo check --manifest-path src-tauri/Cargo.toml
 ```
