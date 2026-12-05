@@ -11,6 +11,7 @@ const backendDir = path.join(appDir, 'backend-go')
 const binariesDir = path.join(appDir, 'src-tauri', 'binaries')
 const targetDir = resolveBuildLocations().rustTargetDir
 const debugDir = path.join(targetDir, 'debug')
+const releaseDir = path.join(targetDir, 'release')
 
 function run(command, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -56,11 +57,14 @@ async function main() {
   const tuple = await hostTuple()
   const output = path.join(binariesDir, sidecarName(tuple))
   const devOutput = path.join(debugDir, devSidecarName())
+  const releaseOutput = path.join(releaseDir, devSidecarName())
   await fs.mkdir(binariesDir, { recursive: true })
   await fs.mkdir(debugDir, { recursive: true })
+  await fs.mkdir(releaseDir, { recursive: true })
   await run('go', ['mod', 'download'], { cwd: backendDir })
   await run('go', ['build', '-trimpath', '-ldflags', '-s -w', '-o', output, '.'], { cwd: backendDir })
   await fs.copyFile(output, devOutput)
+  await fs.copyFile(output, releaseOutput)
 }
 
 main().catch(error => {
