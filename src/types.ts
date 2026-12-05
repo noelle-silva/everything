@@ -61,6 +61,12 @@ export type SetupInfo = {
   requiresConsent: SetupMode[]
 }
 
+export type ExternalAccessStatus = {
+  listening: boolean
+  listeningPort: number
+  error?: string
+}
+
 export type HealthInfo = {
   ok: boolean
   channel: EverythingChannel
@@ -70,6 +76,7 @@ export type HealthInfo = {
   vendor: VendorStatus
   setup: SetupState
   runtime: RuntimeStatus
+  access?: ExternalAccessStatus
   errors: string[]
 }
 
@@ -99,6 +106,9 @@ export type ExternalAccessState = {
   version: number
   port: number
   keys: ExternalAccessKey[]
+  listening?: boolean
+  listeningPort?: number
+  error?: string
 }
 
 export const SEARCH_LAYOUTS = ['list', 'compact', 'detail', 'grid'] as const

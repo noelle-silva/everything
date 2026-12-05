@@ -11,10 +11,22 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
-// accessMaxBodyBytes 限制外部请求体大小：JSON-RPC 请求本身很小，超出即无法解析。
-const accessMaxBodyBytes = 1 << 20
+const (
+	// accessMaxBodyBytes 限制外部请求体大小：JSON-RPC 请求本身很小，超出即无法解析。
+	accessMaxBodyBytes      = 1 << 20
+	accessReadHeaderTimeout = 10 * time.Second
+	accessIdleTimeout       = 60 * time.Second
+)
+
+// accessServerStatus 描述外部访问 HTTP 服务的真实监听状态。
+type accessServerStatus struct {
+	Listening     bool   `json:"listening"`
+	ListeningPort int    `json:"listeningPort"`
+	Error         string `json:"error,omitempty"`
+}
 
 // accessAllowedMethods 是外部访问允许调用的只读方法白名单。
 // 管理（everything.access.*）、安装（everything.setup.*）、运行（everything.runtime.*）
@@ -39,15 +51,26 @@ type accessResponse struct {
 // accessServer 是外部访问服务：在配置端口上监听 HTTP，校验访问密钥，
 // 并把白名单内的只读方法路由到数据能力（后台 dispatch）。
 type accessServer struct {
-	svc      *service
-	mu       sync.Mutex
-	port     int
-	listener net.Listener
-	server   *http.Server
+	svc       *service
+	mu        sync.Mutex
+	port      int
+	listener  net.Listener
+	server    *http.Server
+	lastError string
 }
 
 func newAccessServer(svc *service) *accessServer {
 	return &accessServer{svc: svc}
+}
+
+func (a *accessServer) status() accessServerStatus {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return accessServerStatus{
+		Listening:     a.listener != nil,
+		ListeningPort: a.port,
+		Error:         a.lastError,
+	}
 }
 
 // listen 让服务在指定端口上监听；先监听新端口成功后再切换，失败时保持原监听不变。
@@ -56,20 +79,38 @@ func (a *accessServer) listen(port int) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if port > 0 && a.listener != nil && a.port == port {
+		a.lastError = ""
 		return a.port, nil
 	}
 	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
-		return 0, fmt.Errorf("端口 %d 监听失败：%w", port, err)
+		bindErr := fmt.Errorf("端口 %d 监听失败：%w", port, err)
+		if a.listener == nil {
+			a.lastError = bindErr.Error()
+		}
+		return 0, bindErr
 	}
 	a.shutdownLocked()
-	server := &http.Server{Handler: http.HandlerFunc(a.handle)}
+	server := &http.Server{
+		Handler:           http.HandlerFunc(a.handle),
+		ReadHeaderTimeout: accessReadHeaderTimeout,
+		IdleTimeout:       accessIdleTimeout,
+	}
 	a.listener = listener
 	a.server = server
 	a.port = listener.Addr().(*net.TCPAddr).Port
+	a.lastError = ""
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("外部访问服务停止：%v", err)
+			a.mu.Lock()
+			if a.server == server {
+				a.server = nil
+				a.listener = nil
+				a.port = 0
+				a.lastError = fmt.Sprintf("外部访问服务停止：%v", err)
+			}
+			a.mu.Unlock()
 		}
 	}()
 	return a.port, nil
@@ -80,6 +121,7 @@ func (a *accessServer) stop() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.shutdownLocked()
+	a.lastError = ""
 }
 
 func (a *accessServer) shutdownLocked() {
@@ -124,7 +166,7 @@ func (a *accessServer) handle(w http.ResponseWriter, r *http.Request) {
 		writeAccessResponse(w, http.StatusForbidden, accessFailure("外部访问无权调用该方法"))
 		return
 	}
-	result, err := a.svc.dispatchSafe(method, request.Params)
+	result, err := a.svc.dispatchSafe(r.Context(), method, request.Params)
 	if err != nil {
 		writeAccessResponse(w, http.StatusOK, accessError(err))
 		return

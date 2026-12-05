@@ -2,12 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // startAccessForTest 起一个监听随机端口的外部访问服务，返回端口与一把可用钥匙。
@@ -145,4 +149,114 @@ func TestStartExternalAccessServerSkipsWhenPortUnset(t *testing.T) {
 	if svc.accessServer.port != 0 {
 		t.Fatalf("port = %d, want 0 (no listener)", svc.accessServer.port)
 	}
+}
+
+func TestAccessServerReportsBindFailureAndRecoversOnRetry(t *testing.T) {
+	svc := testService(t)
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	occupiedPort := blocker.Addr().(*net.TCPAddr).Port
+
+	doc := emptyExternalAccessDoc()
+	doc.Port = occupiedPort
+	if err := svc.saveExternalAccess(doc); err != nil {
+		_ = blocker.Close()
+		t.Fatal(err)
+	}
+
+	if err := svc.startExternalAccessServer(); err == nil {
+		_ = blocker.Close()
+		t.Fatal("expected startup listen to fail when port is occupied")
+	}
+
+	loaded, err := svc.loadExternalAccess()
+	if err != nil {
+		_ = blocker.Close()
+		t.Fatal(err)
+	}
+	if loaded.Port != occupiedPort || loaded.Listening || loaded.ListeningPort != 0 || loaded.Error == "" {
+		_ = blocker.Close()
+		t.Fatalf("unexpected failed access status: %+v", loaded)
+	}
+
+	healthAny, err := svc.dispatchSafe(context.Background(), "everything.health", nil)
+	if err != nil {
+		_ = blocker.Close()
+		t.Fatal(err)
+	}
+	healthMap, ok := healthAny.(map[string]any)
+	if !ok {
+		_ = blocker.Close()
+		t.Fatalf("unexpected health type: %T", healthAny)
+	}
+	accessStatus, ok := healthMap["access"].(accessServerStatus)
+	if !ok || accessStatus.Listening || accessStatus.Error == "" {
+		_ = blocker.Close()
+		t.Fatalf("expected health to report access listen failure, got %#v", healthMap["access"])
+	}
+
+	// 释放占用端口后重试保存同一端口，应恢复监听并清除错误。
+	_ = blocker.Close()
+	recovered, err := svc.saveExternalAccessPort(float64(occupiedPort))
+	if err != nil {
+		t.Fatalf("retry listen after port release failed: %v", err)
+	}
+	t.Cleanup(svc.accessServer.stop)
+	if !recovered.Listening || recovered.ListeningPort != occupiedPort || recovered.Error != "" {
+		t.Fatalf("expected recovered listening status, got %+v", recovered)
+	}
+
+	raw, err := os.ReadFile(svc.externalAccessPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "listening") || strings.Contains(string(raw), "listeningPort") {
+		t.Fatalf("runtime listening fields must not be persisted to disk: %s", string(raw))
+	}
+}
+
+func TestAccessServerHTTPClientDisconnectCancelsSearch(t *testing.T) {
+	svc := testService(t)
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	svc.searchExec = func(ctx context.Context, _ time.Duration, _, _, _ string, _ int, _ string) (string, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		return "", ctx.Err()
+	}
+
+	port, key := startAccessForTest(t, svc)
+	clientCtx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(clientCtx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/rpc", port), strings.NewReader(`{"method":"everything.search","params":{"query":"slow"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+key)
+
+	done := make(chan error, 1)
+	go func() {
+		resp, reqErr := http.DefaultClient.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		done <- reqErr
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HTTP search did not reach searchExec")
+	}
+	cancel()
+
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backend search did not cancel when HTTP client disconnected")
+	}
+	<-done
 }

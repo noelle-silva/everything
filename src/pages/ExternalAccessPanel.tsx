@@ -44,11 +44,27 @@ export function ExternalAccessPanel(props: ExternalAccessPanelProps) {
 
   const port = access?.port || 0
   const keys = access?.keys || []
+  const listening = Boolean(access?.listening)
+  const listeningPort = access?.listeningPort || port
+  const listenFailed = port > 0 && access !== null && !listening
   const actionsDisabled = !clientReady || portBusy
 
   React.useEffect(() => {
     setPortText(access && access.port > 0 ? String(access.port) : '')
   }, [access?.port])
+
+  const retryListen = React.useCallback(async () => {
+    if (portBusy || port <= 0) return
+    setPortBusy(true)
+    setPortError(null)
+    try {
+      await onSavePort(port)
+    } catch (e) {
+      setPortError(String((e as { message?: string })?.message || e || '重试监听端口失败'))
+    } finally {
+      setPortBusy(false)
+    }
+  }, [onSavePort, port, portBusy])
 
   const savePort = React.useCallback(async () => {
     if (portBusy) return
@@ -169,9 +185,26 @@ export function ExternalAccessPanel(props: ExternalAccessPanelProps) {
 
         <div className="everything-access-section">
           <strong className="everything-access-section-title">访问地址</strong>
-          <code className="everything-access-endpoint">
-            {port > 0 ? `http://127.0.0.1:${port}` : '尚未配置开放端口'}
-          </code>
+          <div className="everything-access-port-row">
+            <code className="everything-access-endpoint">
+              {port > 0 ? `http://127.0.0.1:${listening ? listeningPort : port}` : '尚未配置开放端口'}
+            </code>
+            {port > 0 && access !== null ? (
+              <span className={listening ? 'everything-status-badge everything-status-ready' : 'everything-status-badge everything-status-starting'}>
+                {listening ? '监听中' : '未监听'}
+              </span>
+            ) : null}
+            {listenFailed ? (
+              <button type="button" className="everything-secondary-button" onClick={() => void retryListen()} disabled={actionsDisabled}>
+                {portBusy ? '重试中…' : '重试监听'}
+              </button>
+            ) : null}
+          </div>
+          {listenFailed ? (
+            <p className="everything-error-text">
+              {access?.error || `端口 ${port} 未处于监听状态，可能被其他进程占用。`}
+            </p>
+          ) : null}
         </div>
 
         <div className="everything-access-section">

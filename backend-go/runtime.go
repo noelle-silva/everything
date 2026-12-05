@@ -129,6 +129,12 @@ func (svc *service) restartRuntimeOnlyLocked() error {
 }
 
 func (svc *service) stopRuntimeLocked() error {
+	if _, err := os.Stat(svc.runtimeEsExePath()); err == nil {
+		_, err := runCommandOutput(runtimeCommandTimeout, svc.runtimeEsExePath(), "-instance", svc.identity.InstanceName, "-exit")
+		if err == nil || isEverythingIPCNotFound(err.Error()) {
+			return nil
+		}
+	}
 	if _, err := runCommandOutput(runtimeCommandTimeout, svc.runtimeEverythingExePath(), "-instance", svc.identity.InstanceName, "-exit"); err != nil {
 		return fmt.Errorf("stop Everything runtime failed: %w", err)
 	}

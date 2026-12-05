@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,9 +13,10 @@ import (
 )
 
 const (
-	dataSchemaVersion = 1
-	dataVersion       = 1
-	metaFile          = "_meta.json"
+	dataSchemaVersion     = 1
+	dataVersion           = 1
+	metaFile              = "_meta.json"
+	maxConcurrentSearches = 4
 )
 
 type service struct {
@@ -24,7 +26,11 @@ type service struct {
 	serviceOps          globalServiceOps
 	accessServer        *accessServer
 	runtimeStartupError string
-	mu                  sync.Mutex
+	mu                  sync.RWMutex
+	accessMu            sync.RWMutex
+	clipboardMu         sync.Mutex
+	searchSem           chan struct{}
+	searchExec          func(ctx context.Context, timeout time.Duration, esPath, instance, query string, limit int, scopePath string) (string, error)
 }
 
 type metaDoc struct {
@@ -56,7 +62,13 @@ func newService() (*service, error) {
 		return nil, err
 	}
 
-	svc := &service{dataDir: dataAbs, packageDir: packageAbs, identity: identity, serviceOps: windowsGlobalServiceOps{}}
+	svc := &service{
+		dataDir:    dataAbs,
+		packageDir: packageAbs,
+		identity:   identity,
+		serviceOps: windowsGlobalServiceOps{},
+		searchSem:  make(chan struct{}, maxConcurrentSearches),
+	}
 	svc.accessServer = newAccessServer(svc)
 	return svc, nil
 }
@@ -81,33 +93,45 @@ func (svc *service) ensureReady() error {
 	return nil
 }
 
-func (svc *service) dispatchSafe(method string, params json.RawMessage) (result any, err error) {
+func (svc *service) dispatchSafe(ctx context.Context, method string, params json.RawMessage) (result any, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("request handler panic: %v", recovered)
 		}
 	}()
-	return svc.dispatch(method, params)
+	return svc.dispatch(ctx, method, params)
 }
 
-func (svc *service) dispatch(method string, params json.RawMessage) (any, error) {
-	svc.mu.Lock()
-	defer svc.mu.Unlock()
+func (svc *service) dispatch(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	switch method {
 	case "everything.health":
+		svc.mu.RLock()
+		defer svc.mu.RUnlock()
 		return svc.healthLocked()
 	case "everything.search":
-		return svc.searchLocked(params)
+		// 只读搜索不持有全局互斥锁，避免单次底层搜索阻塞健康检查、重启或其他搜索。
+		return svc.search(ctx, params)
 	case "everything.setup.get":
+		svc.mu.RLock()
+		defer svc.mu.RUnlock()
 		return svc.setupInfoLocked()
 	case "everything.setup.enableGlobal":
+		svc.mu.Lock()
+		defer svc.mu.Unlock()
 		return svc.enableGlobalSetupLocked()
 	case "everything.runtime.restart":
+		svc.mu.Lock()
+		defer svc.mu.Unlock()
 		return svc.restartRuntimeLocked()
 	case "everything.openPath":
 		return nil, svc.openPathLocked(params)
 	case "everything.copyPath":
+		svc.clipboardMu.Lock()
+		defer svc.clipboardMu.Unlock()
 		return nil, svc.copyPathLocked(params)
 	case "everything.revealPath":
 		return nil, svc.revealPathLocked(params)
@@ -123,6 +147,24 @@ func (svc *service) dispatch(method string, params json.RawMessage) (any, error)
 		return svc.saveExternalAccessPort(numberField(params, "port"))
 	default:
 		return nil, fmt.Errorf("unknown method: %s", method)
+	}
+}
+
+func (svc *service) getRuntimeStartupError() string {
+	svc.mu.RLock()
+	defer svc.mu.RUnlock()
+	return svc.runtimeStartupError
+}
+
+func (svc *service) acquireSearchSlot(ctx context.Context) (func(), error) {
+	if svc.searchSem == nil {
+		return func() {}, ctx.Err()
+	}
+	select {
+	case svc.searchSem <- struct{}{}:
+		return func() { <-svc.searchSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -162,6 +204,10 @@ func (svc *service) healthLocked() (map[string]any, error) {
 		runtime.Ready = false
 		runtime.Error = "Everything global indexing is not enabled"
 	}
+	var accessStatus accessServerStatus
+	if svc.accessServer != nil {
+		accessStatus = svc.accessServer.status()
+	}
 	return map[string]any{
 		"ok":         vendorErr == nil && setupErr == nil && serviceErr == nil && configured && runtime.Ready,
 		"channel":    svc.identity.Channel,
@@ -171,11 +217,13 @@ func (svc *service) healthLocked() (map[string]any, error) {
 		"vendor":     vendor,
 		"setup":      setup,
 		"runtime":    runtime,
+		"access":     accessStatus,
 		"errors": compactStrings(
 			errorString(vendorErr),
 			errorString(setupErr),
 			errorString(serviceErr),
 			runtime.Error,
+			accessStatus.Error,
 		),
 	}, nil
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -15,7 +16,7 @@ const (
 	defaultSearchLimit   = 120
 	maxSearchLimit       = 500
 	searchConnectTimeout = 5 * time.Second
-	searchTimeout        = 30 * time.Second
+	searchTimeout        = 15 * time.Second
 )
 
 type searchResult struct {
@@ -34,7 +35,10 @@ type searchResponse struct {
 	Results   []searchResult `json:"results"`
 }
 
-func (svc *service) searchLocked(params json.RawMessage) (searchResponse, error) {
+func (svc *service) search(ctx context.Context, params json.RawMessage) (searchResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var payload struct {
 		Query     string `json:"query"`
 		Limit     int    `json:"limit"`
@@ -48,25 +52,50 @@ func (svc *service) searchLocked(params json.RawMessage) (searchResponse, error)
 	if err != nil {
 		return searchResponse{}, err
 	}
-	if query == "" {
-		return searchResponse{Query: query, Limit: normalizeLimit(payload.Limit), ScopePath: scopePath, Results: []searchResult{}}, nil
-	}
-	if err := svc.ensureRuntimeReadyForSearchLocked(); err != nil {
-		return searchResponse{}, err
-	}
 	limit := normalizeLimit(payload.Limit)
-	text, err := runEverythingSearchCSV(searchTimeout, svc.runtimeEsExePath(), svc.identity.InstanceName, query, limit, scopePath)
+	if query == "" {
+		return searchResponse{Query: query, Limit: limit, ScopePath: scopePath, Results: []searchResult{}}, nil
+	}
+
+	release, err := svc.acquireSearchSlot(ctx)
 	if err != nil {
+		return searchResponse{}, fmt.Errorf("Everything search canceled: %w", err)
+	}
+	defer release()
+
+	esPath := svc.runtimeEsExePath()
+	runSearch := svc.searchExec
+	if runSearch == nil {
+		if _, statErr := os.Stat(esPath); statErr != nil {
+			message := strings.TrimSpace(svc.getRuntimeStartupError())
+			if message == "" {
+				message = statErr.Error()
+			}
+			return searchResponse{}, fmt.Errorf("Everything runtime is not ready: %s", message)
+		}
+		runSearch = runEverythingSearchCSV
+	}
+
+	text, err := runSearch(ctx, searchTimeout, esPath, svc.identity.InstanceName, query, limit, scopePath)
+	if err != nil {
+		if ctx.Err() != nil {
+			return searchResponse{}, fmt.Errorf("Everything search canceled: %w", ctx.Err())
+		}
+		if isEverythingIPCNotFound(err.Error()) {
+			if startupErr := strings.TrimSpace(svc.getRuntimeStartupError()); startupErr != "" {
+				return searchResponse{}, fmt.Errorf("Everything runtime is not ready: %s (%v)", startupErr, err)
+			}
+		}
 		return searchResponse{}, fmt.Errorf("Everything search failed: %w", err)
 	}
-	results, err := parseSearchCSV(text)
+	results, err := parseSearchCSVContext(ctx, text)
 	if err != nil {
 		return searchResponse{}, err
 	}
 	return searchResponse{Query: query, Limit: limit, ScopePath: scopePath, Results: results}, nil
 }
 
-func runEverythingSearchCSV(timeout time.Duration, esPath string, instance string, query string, limit int, scopePath string) (string, error) {
+func runEverythingSearchCSV(ctx context.Context, timeout time.Duration, esPath string, instance string, query string, limit int, scopePath string) (string, error) {
 	file, err := os.CreateTemp("", "everything-search-*.csv")
 	if err != nil {
 		return "", fmt.Errorf("create Everything search export failed: %w", err)
@@ -79,7 +108,7 @@ func runEverythingSearchCSV(timeout time.Duration, esPath string, instance strin
 	defer os.Remove(csvPath)
 
 	args := everythingSearchArgs(instance, query, limit, csvPath, scopePath)
-	if _, err := runCommandOutput(timeout, esPath, args...); err != nil {
+	if _, err := runCommandOutputContext(ctx, timeout, esPath, args...); err != nil {
 		return "", err
 	}
 	content, err := os.ReadFile(csvPath)
@@ -87,6 +116,11 @@ func runEverythingSearchCSV(timeout time.Duration, esPath string, instance strin
 		return "", fmt.Errorf("read Everything search export failed: %w", err)
 	}
 	return string(content), nil
+}
+
+func isEverythingIPCNotFound(message string) bool {
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, "ipc window not found") || strings.Contains(lower, "error 8:")
 }
 
 func everythingSearchArgs(instance string, query string, limit int, csvPath string, scopePath string) []string {
@@ -116,23 +150,11 @@ func normalizeSearchScopePath(value string) (string, error) {
 	return normalizeExistingLocalPath(path, "search scope path", true)
 }
 
-func (svc *service) ensureRuntimeReadyForSearchLocked() error {
-	setup, err := svc.readSetupStateLocked()
-	if err != nil {
-		return err
-	}
-	status := svc.runtimeStatusLocked(setup)
-	if status.Ready {
-		return nil
-	}
-	message := strings.TrimSpace(status.Error)
-	if message == "" {
-		message = "Everything runtime is not ready"
-	}
-	return fmt.Errorf("Everything runtime is not ready: %s", message)
+func parseSearchCSV(text string) ([]searchResult, error) {
+	return parseSearchCSVContext(context.Background(), text)
 }
 
-func parseSearchCSV(text string) ([]searchResult, error) {
+func parseSearchCSVContext(ctx context.Context, text string) ([]searchResult, error) {
 	text = strings.TrimPrefix(text, "\ufeff")
 	if strings.TrimSpace(text) == "" {
 		return []searchResult{}, nil
@@ -145,22 +167,43 @@ func parseSearchCSV(text string) ([]searchResult, error) {
 	}
 	results := make([]searchResult, 0, len(records))
 	for _, record := range records {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, fmt.Errorf("Everything search canceled: %w", ctx.Err())
+		}
 		if len(record) < 4 {
 			return nil, fmt.Errorf("Everything search output column mismatch")
 		}
 		name := record[0]
 		path := record[1]
 		fullPath := filepath.Join(path, name)
+		kind := ""
+		if len(record) >= 5 {
+			kind = resultKindFromAttributes(record[4])
+		}
+		if kind == "" {
+			kind = resultKind(fullPath)
+		}
 		results = append(results, searchResult{
 			Name:       name,
 			Path:       path,
 			FullPath:   fullPath,
-			Kind:       resultKind(fullPath),
+			Kind:       kind,
 			Size:       record[2],
 			ModifiedAt: record[3],
 		})
 	}
 	return results, nil
+}
+
+func resultKindFromAttributes(attrs string) string {
+	trimmed := strings.TrimSpace(attrs)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.ContainsAny(trimmed, "Dd") {
+		return "folder"
+	}
+	return "file"
 }
 
 func resultKind(path string) string {

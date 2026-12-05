@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::Manager;
-use tokio::process::{Child, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::backend_lifecycle::BackendProcessState;
 use crate::control_server::random_token;
@@ -70,7 +70,7 @@ pub(crate) async fn start_backend(
 fn spawn_backend_child(
     app: &tauri::AppHandle,
     session_token: &str,
-) -> Result<(Child, ChildStdout), String> {
+) -> Result<(Child, ChildStdout, ChildStdin), String> {
     let data_dir = data_dir::resolve_data_dir(app)?;
     data_dir::ensure_writable_dir(&data_dir)?;
 
@@ -79,7 +79,8 @@ fn spawn_backend_child(
     cmd.env("FW_APP_DATA_DIR", &data_dir);
     cmd.env("FW_APP_PACKAGE_DIR", resolve_package_dir(app)?);
     cmd.env("FW_EVERYTHING_CHANNEL", everything_identity().channel);
-    cmd.stdin(std::process::Stdio::null());
+    cmd.env("FW_APP_WATCH_STDIN_EOF", "1");
+    cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::inherit());
     cmd.kill_on_drop(true);
@@ -92,7 +93,11 @@ fn spawn_backend_child(
         .stdout
         .take()
         .ok_or_else(|| "Everything 后台 stdout 不可用".to_string())?;
-    Ok((child, stdout))
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Everything 后台 stdin 不可用".to_string())?;
+    Ok((child, stdout, stdin))
 }
 
 fn backend_endpoint_from_ready(
