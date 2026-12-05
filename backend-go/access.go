@@ -22,8 +22,18 @@ type externalAccessKey struct {
 	CreatedAtMs float64 `json:"createdAtMs"`
 }
 
-// externalAccessDoc 是外部访问配置文档；port 为 0 表示尚未配置端口。
+// externalAccessDoc 是返回给调用方的外部访问配置与真实监听状态；
+// port 为 0 表示尚未配置端口；listening/listeningPort/error 仅反映运行态，不落盘。
 type externalAccessDoc struct {
+	Version       int                 `json:"version"`
+	Port          int                 `json:"port"`
+	Keys          []externalAccessKey `json:"keys"`
+	Listening     bool                `json:"listening"`
+	ListeningPort int                 `json:"listeningPort"`
+	Error         string              `json:"error,omitempty"`
+}
+
+type externalAccessFileDoc struct {
 	Version int                 `json:"version"`
 	Port    int                 `json:"port"`
 	Keys    []externalAccessKey `json:"keys"`
@@ -44,12 +54,21 @@ func normalizeExternalAccessDoc(doc externalAccessDoc) externalAccessDoc {
 	return doc
 }
 
+func (svc *service) withAccessStatus(doc externalAccessDoc) externalAccessDoc {
+	if svc.accessServer != nil {
+		status := svc.accessServer.status()
+		doc.Listening = status.Listening
+		doc.ListeningPort = status.ListeningPort
+		doc.Error = status.Error
+	}
+	return doc
+}
+
 func (svc *service) externalAccessPath() string {
 	return filepath.Join(svc.dataDir, svc.identity.AccessFile)
 }
 
-// loadExternalAccess 读取外部访问配置；文件不存在时返回空文档（不落盘）。
-func (svc *service) loadExternalAccess() (externalAccessDoc, error) {
+func (svc *service) loadExternalAccessFileLocked() (externalAccessDoc, error) {
 	doc := emptyExternalAccessDoc()
 	if err := readJSON(svc.externalAccessPath(), &doc); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -60,8 +79,30 @@ func (svc *service) loadExternalAccess() (externalAccessDoc, error) {
 	return normalizeExternalAccessDoc(doc), nil
 }
 
+func (svc *service) saveExternalAccessFileLocked(doc externalAccessDoc) error {
+	normalized := normalizeExternalAccessDoc(doc)
+	return writeJSON(svc.externalAccessPath(), externalAccessFileDoc{
+		Version: normalized.Version,
+		Port:    normalized.Port,
+		Keys:    normalized.Keys,
+	})
+}
+
+// loadExternalAccess 读取外部访问配置与当前监听状态；文件不存在时返回空文档（不落盘）。
+func (svc *service) loadExternalAccess() (externalAccessDoc, error) {
+	svc.accessMu.RLock()
+	doc, err := svc.loadExternalAccessFileLocked()
+	svc.accessMu.RUnlock()
+	if err != nil {
+		return externalAccessDoc{}, err
+	}
+	return svc.withAccessStatus(doc), nil
+}
+
 func (svc *service) saveExternalAccess(doc externalAccessDoc) error {
-	return writeJSON(svc.externalAccessPath(), normalizeExternalAccessDoc(doc))
+	svc.accessMu.Lock()
+	defer svc.accessMu.Unlock()
+	return svc.saveExternalAccessFileLocked(doc)
 }
 
 // createExternalAccessKey 生成一把新密钥并持久化。
@@ -74,15 +115,19 @@ func (svc *service) createExternalAccessKey(name string) (externalAccessDoc, err
 	if err != nil {
 		return externalAccessDoc{}, err
 	}
-	doc, err := svc.loadExternalAccess()
+	svc.accessMu.Lock()
+	doc, err := svc.loadExternalAccessFileLocked()
 	if err != nil {
+		svc.accessMu.Unlock()
 		return externalAccessDoc{}, err
 	}
 	doc.Keys = append(doc.Keys, externalAccessKey{Name: keyName, Key: key, CreatedAtMs: nowMs()})
-	if err := svc.saveExternalAccess(doc); err != nil {
+	if err := svc.saveExternalAccessFileLocked(doc); err != nil {
+		svc.accessMu.Unlock()
 		return externalAccessDoc{}, err
 	}
-	return doc, nil
+	svc.accessMu.Unlock()
+	return svc.withAccessStatus(doc), nil
 }
 
 // updateExternalAccessKey 更新指定密钥的名称；密钥本体与创建时间保持不变。
@@ -95,8 +140,10 @@ func (svc *service) updateExternalAccessKey(key string, name string) (externalAc
 	if keyName == "" {
 		return externalAccessDoc{}, errors.New("密钥名称不能为空")
 	}
-	doc, err := svc.loadExternalAccess()
+	svc.accessMu.Lock()
+	doc, err := svc.loadExternalAccessFileLocked()
 	if err != nil {
+		svc.accessMu.Unlock()
 		return externalAccessDoc{}, err
 	}
 	found := false
@@ -109,12 +156,15 @@ func (svc *service) updateExternalAccessKey(key string, name string) (externalAc
 		break
 	}
 	if !found {
+		svc.accessMu.Unlock()
 		return externalAccessDoc{}, fmt.Errorf("访问密钥不存在：%s", target)
 	}
-	if err := svc.saveExternalAccess(doc); err != nil {
+	if err := svc.saveExternalAccessFileLocked(doc); err != nil {
+		svc.accessMu.Unlock()
 		return externalAccessDoc{}, err
 	}
-	return doc, nil
+	svc.accessMu.Unlock()
+	return svc.withAccessStatus(doc), nil
 }
 
 // deleteExternalAccessKey 删除指定密钥并持久化。
@@ -123,8 +173,10 @@ func (svc *service) deleteExternalAccessKey(key string) (externalAccessDoc, erro
 	if target == "" {
 		return externalAccessDoc{}, errors.New("缺少访问密钥")
 	}
-	doc, err := svc.loadExternalAccess()
+	svc.accessMu.Lock()
+	doc, err := svc.loadExternalAccessFileLocked()
 	if err != nil {
+		svc.accessMu.Unlock()
 		return externalAccessDoc{}, err
 	}
 	next := make([]externalAccessKey, 0, len(doc.Keys))
@@ -137,13 +189,16 @@ func (svc *service) deleteExternalAccessKey(key string) (externalAccessDoc, erro
 		next = append(next, entry)
 	}
 	if !found {
+		svc.accessMu.Unlock()
 		return externalAccessDoc{}, fmt.Errorf("访问密钥不存在：%s", target)
 	}
 	doc.Keys = next
-	if err := svc.saveExternalAccess(doc); err != nil {
+	if err := svc.saveExternalAccessFileLocked(doc); err != nil {
+		svc.accessMu.Unlock()
 		return externalAccessDoc{}, err
 	}
-	return doc, nil
+	svc.accessMu.Unlock()
+	return svc.withAccessStatus(doc), nil
 }
 
 // saveExternalAccessPort 保存开放端口并让外部访问服务真实监听该端口；
@@ -152,25 +207,30 @@ func (svc *service) saveExternalAccessPort(port float64) (externalAccessDoc, err
 	if port != math.Trunc(port) || port < 1 || port > maxAccessPort {
 		return externalAccessDoc{}, fmt.Errorf("端口必须是 1 到 %d 之间的整数", maxAccessPort)
 	}
-	doc, err := svc.loadExternalAccess()
+	svc.accessMu.Lock()
+	doc, err := svc.loadExternalAccessFileLocked()
 	if err != nil {
+		svc.accessMu.Unlock()
 		return externalAccessDoc{}, err
 	}
 	if _, err := svc.accessServer.listen(int(port)); err != nil {
+		svc.accessMu.Unlock()
 		return externalAccessDoc{}, err
 	}
 	previousPort := doc.Port
 	doc.Port = int(port)
-	if err := svc.saveExternalAccess(doc); err != nil {
+	if err := svc.saveExternalAccessFileLocked(doc); err != nil {
 		// 落盘失败：尽量恢复原有监听，保持配置与运行一致。
 		if previousPort > 0 {
 			_, _ = svc.accessServer.listen(previousPort)
 		} else {
 			svc.accessServer.stop()
 		}
+		svc.accessMu.Unlock()
 		return externalAccessDoc{}, err
 	}
-	return doc, nil
+	svc.accessMu.Unlock()
+	return svc.withAccessStatus(doc), nil
 }
 
 func newAccessKey() (string, error) {

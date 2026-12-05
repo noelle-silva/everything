@@ -1,20 +1,24 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, ChildStdout};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex as AsyncMutex;
 
 const ENDPOINT_WAIT_ATTEMPTS: usize = 100;
 const ENDPOINT_WAIT_INTERVAL: Duration = Duration::from_millis(50);
 const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(300);
+const KILL_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub(crate) struct BackendProcessState<E: Clone + Send + 'static> {
     inner: Arc<BackendProcessInner<E>>,
 }
 
 struct BackendProcessInner<E: Clone + Send + 'static> {
-    child: AsyncMutex<Option<Child>>,
+    child: Mutex<Option<Child>>,
+    stdin: Mutex<Option<ChildStdin>>,
     endpoint: Mutex<Option<E>>,
     last_error: Mutex<Option<String>>,
     lifecycle: AsyncMutex<()>,
@@ -24,7 +28,8 @@ impl<E: Clone + Send + 'static> Default for BackendProcessState<E> {
     fn default() -> Self {
         Self {
             inner: Arc::new(BackendProcessInner {
-                child: AsyncMutex::new(None),
+                child: Mutex::new(None),
+                stdin: Mutex::new(None),
                 endpoint: Mutex::new(None),
                 last_error: Mutex::new(None),
                 lifecycle: AsyncMutex::new(()),
@@ -42,18 +47,20 @@ impl<E: Clone + Send + 'static> Drop for BackendProcessState<E> {
 impl<E: Clone + Send + 'static> BackendProcessState<E> {
     pub(crate) async fn start<F, P>(&self, spawn_child: F, parse_ready: P) -> Result<(), String>
     where
-        F: FnOnce() -> Result<(Child, ChildStdout), String>,
+        F: FnOnce() -> Result<(Child, ChildStdout, ChildStdin), String>,
         P: Fn(serde_json::Value) -> Option<E> + Send + 'static,
     {
         let _guard = self.inner.lifecycle.lock().await;
-        if self.inner.refresh_child_status().await {
+        if self.inner.refresh_child_status() {
             return Ok(());
         }
 
         self.inner.clear_runtime_state();
-        let (child, stdout) = spawn_child()?;
-        {
-            let mut guard = self.inner.child.lock().await;
+        let (child, stdout, stdin) = spawn_child()?;
+        if let Ok(mut guard) = self.inner.stdin.lock() {
+            *guard = Some(stdin);
+        }
+        if let Ok(mut guard) = self.inner.child.lock() {
             *guard = Some(child);
         }
 
@@ -63,9 +70,20 @@ impl<E: Clone + Send + 'static> BackendProcessState<E> {
     }
 
     pub(crate) fn stop_sync(&self) {
-        if let Ok(mut child) = self.inner.child.try_lock() {
-            if let Some(mut ch) = child.take() {
+        // 先关闭 stdin 管道，让后台进程收到 EOF 后主动释放监听端口并退出。
+        if let Ok(mut stdin) = self.inner.stdin.lock() {
+            drop(stdin.take());
+        }
+        let child = self
+            .inner
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(mut ch) = child {
+            if !wait_child_exit(&mut ch, GRACEFUL_STOP_TIMEOUT) {
                 let _ = ch.start_kill();
+                let _ = wait_child_exit(&mut ch, KILL_WAIT_TIMEOUT);
             }
         }
         self.inner.clear_runtime_state();
@@ -81,7 +99,7 @@ impl<E: Clone + Send + 'static> BackendProcessState<E> {
 
     pub(crate) async fn endpoint(&self, not_ready_message: &str) -> Result<E, String> {
         for _ in 0..ENDPOINT_WAIT_ATTEMPTS {
-            self.inner.refresh_child_status().await;
+            self.inner.refresh_child_status();
             if let Some(error) = self.inner.runtime_error() {
                 return Err(error);
             }
@@ -116,7 +134,7 @@ impl<E: Clone + Send + 'static> BackendProcessState<E> {
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(REAPER_POLL_INTERVAL).await;
-                if !inner.refresh_child_status().await {
+                if !inner.refresh_child_status() {
                     return;
                 }
             }
@@ -124,11 +142,28 @@ impl<E: Clone + Send + 'static> BackendProcessState<E> {
     }
 }
 
+fn wait_child_exit(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(STOP_POLL_INTERVAL);
+            }
+        }
+    }
+}
+
 impl<E: Clone + Send + 'static> BackendProcessInner<E> {
-    async fn refresh_child_status(&self) -> bool {
+    fn refresh_child_status(&self) -> bool {
         let mut exit_message = None;
         let running = {
-            let mut child = self.child.lock().await;
+            let Ok(mut child) = self.child.lock() else {
+                return false;
+            };
             let Some(ch) = child.as_mut() else {
                 return false;
             };
@@ -150,6 +185,12 @@ impl<E: Clone + Send + 'static> BackendProcessInner<E> {
                 }
             }
         };
+
+        if !running {
+            if let Ok(mut stdin) = self.stdin.lock() {
+                drop(stdin.take());
+            }
+        }
 
         if let Some(message) = exit_message {
             self.clear_endpoint();
@@ -193,5 +234,49 @@ impl<E: Clone + Send + 'static> BackendProcessInner<E> {
         if let Ok(mut error) = self.last_error.lock() {
             *error = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BackendProcessState;
+    use tokio::process::Command;
+
+    #[tokio::test]
+    async fn stop_sync_closes_stdin_and_terminates_child() {
+        let state: BackendProcessState<String> = BackendProcessState::default();
+        let mut cmd = if cfg!(target_os = "windows") {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/C", "findstr", "^"]);
+            c
+        } else {
+            Command::new("cat")
+        };
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().expect("spawn stdin-waiting child");
+        let stdout = child.stdout.take().expect("stdout");
+        let stdin = child.stdin.take().expect("stdin");
+        let pid = child.id().expect("child pid");
+        assert!(pid > 0);
+
+        {
+            let mut guard = state.inner.stdin.lock().expect("stdin lock");
+            *guard = Some(stdin);
+        }
+        {
+            let mut guard = state.inner.child.lock().expect("child lock");
+            *guard = Some(child);
+        }
+        drop(stdout);
+
+        state.stop_sync();
+
+        assert!(state.inner.child.lock().expect("child lock").is_none());
+        assert!(state.inner.stdin.lock().expect("stdin lock").is_none());
+        assert!(state.inner.endpoint().is_none());
     }
 }

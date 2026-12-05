@@ -1,14 +1,21 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestValidateVendorManifest(t *testing.T) {
@@ -235,11 +242,241 @@ func TestEverythingSearchArgsExportUTF8CSV(t *testing.T) {
 }
 
 func TestSearchTimeoutBudget(t *testing.T) {
-	if searchTimeout != 30*time.Second {
-		t.Fatalf("search timeout = %s, want 30s", searchTimeout)
+	if searchTimeout != 15*time.Second {
+		t.Fatalf("search timeout = %s, want 15s", searchTimeout)
+	}
+	if searchTimeout <= searchConnectTimeout {
+		t.Fatalf("search timeout (%s) must exceed es connection timeout (%s)", searchTimeout, searchConnectTimeout)
 	}
 	if commandTimeoutWithGrace(searchConnectTimeout) <= searchConnectTimeout {
 		t.Fatal("external command timeout must outlive es connection timeout")
+	}
+}
+
+func TestParseSearchCSVUsesAttributesWithoutStat(t *testing.T) {
+	results, err := parseSearchCSV("nonexistent-dir,Z:\\Missing,0,2026-01-02 03:04,D\nnonexistent-file.txt,Z:\\Missing,42,2026-01-02 03:04,A\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("result count = %d, want 2", len(results))
+	}
+	if results[0].Kind != "folder" || results[1].Kind != "file" {
+		t.Fatalf("unexpected kinds: %+v", results)
+	}
+}
+
+func TestSearchDoesNotBlockHealthAccessOrConcurrentSearch(t *testing.T) {
+	svc := testService(t)
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	svc.searchExec = func(ctx context.Context, _ time.Duration, _, _, query string, _ int, _ string) (string, error) {
+		if query == "slow" {
+			close(slowStarted)
+			select {
+			case <-releaseSlow:
+				return "slow.txt,C:\\Temp,10,2026-01-02 03:04,A\n", nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		return "fast.txt,C:\\Temp,20,2026-01-02 03:04,A\n", nil
+	}
+
+	slowDone := make(chan error, 1)
+	go func() {
+		_, err := svc.dispatchSafe(context.Background(), "everything.search", json.RawMessage(`{"query":"slow"}`))
+		slowDone <- err
+	}()
+
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow search did not start")
+	}
+
+	// 并发搜索与非搜索 RPC 不应被卡住的慢搜索阻塞。
+	fastResult, err := svc.dispatchSafe(context.Background(), "everything.search", json.RawMessage(`{"query":"fast"}`))
+	if err != nil {
+		t.Fatalf("fast concurrent search failed: %v", err)
+	}
+	resp, ok := fastResult.(searchResponse)
+	if !ok || len(resp.Results) != 1 || resp.Results[0].Name != "fast.txt" {
+		t.Fatalf("unexpected fast search result: %#v", fastResult)
+	}
+	if _, err := svc.dispatchSafe(context.Background(), "everything.access.load", nil); err != nil {
+		t.Fatalf("access.load blocked or failed during slow search: %v", err)
+	}
+	if _, err := svc.dispatchSafe(context.Background(), "everything.setup.get", nil); err != nil {
+		t.Fatalf("setup.get blocked or failed during slow search: %v", err)
+	}
+
+	close(releaseSlow)
+	select {
+	case err := <-slowDone:
+		if err != nil {
+			t.Fatalf("slow search failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow search did not finish after release")
+	}
+}
+
+func TestSearchCancelsWhenCallerContextDisconnects(t *testing.T) {
+	svc := testService(t)
+	started := make(chan struct{})
+	canceledObserved := make(chan struct{})
+	svc.searchExec = func(ctx context.Context, _ time.Duration, _, _, _ string, _ int, _ string) (string, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceledObserved)
+		return "", ctx.Err()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := svc.dispatchSafe(ctx, "everything.search", json.RawMessage(`{"query":"hang"}`))
+		errCh <- err
+	}()
+
+	<-started
+	cancel()
+
+	select {
+	case <-canceledObserved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("searchExec did not observe context cancellation")
+	}
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "canceled") {
+			t.Fatalf("expected canceled error, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatchSafe did not return after cancel")
+	}
+}
+
+func TestSearchSemaphoreRespectsContextCancellation(t *testing.T) {
+	svc := testService(t)
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	allEntered := make(chan struct{})
+	var enteredMu sync.Mutex
+	enteredCount := 0
+	svc.searchExec = func(ctx context.Context, _ time.Duration, _, _, _ string, _ int, _ string) (string, error) {
+		enteredMu.Lock()
+		enteredCount++
+		if enteredCount == maxConcurrentSearches {
+			close(allEntered)
+		}
+		enteredMu.Unlock()
+		select {
+		case <-release:
+			return "", nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+
+	for i := 0; i < maxConcurrentSearches; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = svc.dispatchSafe(context.Background(), "everything.search", json.RawMessage(`{"query":"fill"}`))
+		}()
+	}
+	select {
+	case <-allEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected search slots to fill")
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := svc.dispatchSafe(waitCtx, "everything.search", json.RawMessage(`{"query":"overflow"}`))
+	if err == nil {
+		t.Fatal("expected overflow search to fail on deadline")
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("overflow search took too long to abort: %s", time.Since(start))
+	}
+
+	close(release)
+	wg.Wait()
+}
+
+func TestWebSocketHandleConnectionDispatchesConcurrently(t *testing.T) {
+	svc := testService(t)
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	svc.searchExec = func(ctx context.Context, _ time.Duration, _, _, _ string, _ int, _ string) (string, error) {
+		close(slowStarted)
+		select {
+		case <-releaseSlow:
+			return "done.txt,C:\\Temp,1,2026-01-02 03:04,A\n", nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		go handleConnection(conn, svc)
+	}))
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if err := conn.WriteJSON(requestFrame{ID: "req-slow", Type: "request", Method: "everything.search", Params: json.RawMessage(`{"query":"slow"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	<-slowStarted
+
+	if err := conn.WriteJSON(requestFrame{ID: "req-fast", Type: "request", Method: "everything.access.load", Params: json.RawMessage(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var first responseFrame
+	if err := conn.ReadJSON(&first); err != nil {
+		t.Fatalf("expected fast response before slow finishes: %v", err)
+	}
+	if first.ID != "req-fast" || !first.OK {
+		t.Fatalf("first response = %+v, want req-fast ok", first)
+	}
+
+	close(releaseSlow)
+	var second responseFrame
+	if err := conn.ReadJSON(&second); err != nil {
+		t.Fatalf("expected slow response after release: %v", err)
+	}
+	if second.ID != "req-slow" || !second.OK {
+		t.Fatalf("second response = %+v, want req-slow ok", second)
+	}
+}
+
+func TestShouldWatchStdinEOF(t *testing.T) {
+	for _, truthy := range []string{"1", "true", "TRUE", " yes "} {
+		if !shouldWatchStdinEOF(truthy) {
+			t.Fatalf("expected %q to enable stdin EOF watch", truthy)
+		}
+	}
+	for _, falsy := range []string{"", "0", "false", "no"} {
+		if shouldWatchStdinEOF(falsy) {
+			t.Fatalf("expected %q to disable stdin EOF watch", falsy)
+		}
 	}
 }
 
@@ -326,7 +563,13 @@ func testService(t *testing.T) *service {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := &service{dataDir: t.TempDir(), packageDir: t.TempDir(), identity: identity, serviceOps: fakeGlobalServiceOps{}}
+	svc := &service{
+		dataDir:    t.TempDir(),
+		packageDir: t.TempDir(),
+		identity:   identity,
+		serviceOps: fakeGlobalServiceOps{},
+		searchSem:  make(chan struct{}, maxConcurrentSearches),
+	}
 	svc.accessServer = newAccessServer(svc)
 	return svc
 }
