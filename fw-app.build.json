@@ -16,7 +16,7 @@
           "to": "everything.exe"
         },
         {
-          "from": "src-tauri/target/release/everything-backend.exe",
+          "from": "src-tauri/binaries/everything-backend-x86_64-pc-windows-msvc.exe",
           "to": "everything-backend.exe"
         },
         {
@@ -43,7 +43,7 @@
           "to": "everything.exe"
         },
         {
-          "from": "src-tauri/target/debug/everything-backend.exe",
+          "from": "src-tauri/binaries/everything-backend-x86_64-pc-windows-msvc.exe",
           "to": "everything-backend.exe"
         },
         {
