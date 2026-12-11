@@ -41,7 +41,17 @@ pub(crate) fn current() -> &'static LaunchConfig {
     CURRENT.get().expect("启动配置尚未初始化")
 }
 
+/// 读取可选的启动实例名；配置尚未初始化时按未指定处理。
+pub(crate) fn optional_instance() -> Option<&'static str> {
+    CURRENT.get().and_then(LaunchConfig::instance)
+}
+
 impl LaunchConfig {
+    /// 可选的启动实例名，用于派生隔离的 Everything 实例标识。
+    pub(crate) fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
+    }
+
     /// 有实例名时在基础标识后追加实例名，单实例锁因此按实例区分。
     pub(crate) fn desktop_identifier(&self, base: &str) -> String {
         match &self.instance {
@@ -139,6 +149,13 @@ mod tests {
     fn instance_extends_identifier() {
         let config = parse(r#"{ "instance": "012-fix", "devServerPort": 20001 }"#).unwrap();
         assert_eq!(config.desktop_identifier(BASE), "com.fastwindow.everything.012-fix");
+        assert_eq!(config.instance(), Some("012-fix"));
+    }
+
+    #[test]
+    fn missing_instance_exposes_none() {
+        let config = parse(r#"{ "devServerPort": 20001 }"#).unwrap();
+        assert_eq!(config.instance(), None);
     }
 
     #[test]

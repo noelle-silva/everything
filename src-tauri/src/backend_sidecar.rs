@@ -8,6 +8,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use crate::backend_lifecycle::BackendProcessState;
 use crate::control_server::random_token;
 use crate::data_dir;
+use crate::launch_config;
 
 const EVERYTHING_INSTANCE_PREFIX: &str = "fast-window-everything";
 
@@ -31,6 +32,8 @@ pub(crate) struct BackendState {
 
 struct EverythingIdentity {
     channel: &'static str,
+    /// 清洗后的可选隔离实例后缀；为空表示使用默认实例。
+    instance: Option<String>,
     instance_name: String,
 }
 
@@ -78,7 +81,11 @@ fn spawn_backend_child(
     cmd.env("FW_APP_SESSION_TOKEN", session_token);
     cmd.env("FW_APP_DATA_DIR", &data_dir);
     cmd.env("FW_APP_PACKAGE_DIR", resolve_package_dir(app)?);
-    cmd.env("FW_EVERYTHING_CHANNEL", everything_identity().channel);
+    let identity = everything_identity();
+    cmd.env("FW_EVERYTHING_CHANNEL", identity.channel);
+    if let Some(instance) = identity.instance.as_deref() {
+        cmd.env("FW_EVERYTHING_INSTANCE", instance);
+    }
     cmd.env("FW_APP_WATCH_STDIN_EOF", "1");
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
@@ -157,15 +164,37 @@ fn resolve_backend_sidecar(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 fn everything_identity() -> EverythingIdentity {
+    everything_identity_for(launch_config::optional_instance())
+}
+
+/// 派生 Everything 实例标识：未指定实例时保持既有命名；指定时只保留
+/// [a-zA-Z0-9_-] 并追加后缀，确保与 Go 侧 FW_EVERYTHING_INSTANCE 清洗规则一致。
+fn everything_identity_for(instance: Option<&str>) -> EverythingIdentity {
     let channel = if cfg!(debug_assertions) {
         "dev"
     } else {
         "release"
     };
+    let instance = instance.and_then(sanitize_instance);
+    let mut instance_name = format!("{EVERYTHING_INSTANCE_PREFIX}-{channel}");
+    if let Some(suffix) = instance.as_deref() {
+        instance_name.push('-');
+        instance_name.push_str(suffix);
+    }
     EverythingIdentity {
         channel,
-        instance_name: format!("{EVERYTHING_INSTANCE_PREFIX}-{channel}"),
+        instance,
+        instance_name,
     }
+}
+
+fn sanitize_instance(value: &str) -> Option<String> {
+    let sanitized: String = value
+        .trim()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+        .collect();
+    (!sanitized.is_empty()).then_some(sanitized)
 }
 
 fn resolve_package_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -208,20 +237,43 @@ pub(crate) fn stop_everything_runtime(app: &tauri::AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn identity_matches_build_profile() {
-        let identity = super::everything_identity();
-        let expected = if cfg!(debug_assertions) {
+    fn expected_channel() -> &'static str {
+        if cfg!(debug_assertions) {
             "dev"
         } else {
             "release"
-        };
-        let expected_instance = if cfg!(debug_assertions) {
-            "fast-window-everything-dev"
-        } else {
-            "fast-window-everything-release"
-        };
-        assert_eq!(identity.channel, expected);
-        assert_eq!(identity.instance_name, expected_instance);
+        }
+    }
+
+    #[test]
+    fn identity_matches_build_profile_without_instance() {
+        let identity = super::everything_identity_for(None);
+        assert_eq!(identity.channel, expected_channel());
+        assert_eq!(
+            identity.instance_name,
+            format!("fast-window-everything-{}", expected_channel())
+        );
+        assert_eq!(identity.instance, None);
+    }
+
+    #[test]
+    fn identity_appends_sanitized_instance() {
+        let identity = super::everything_identity_for(Some(" lease 01/ab:cd "));
+        assert_eq!(identity.channel, expected_channel());
+        assert_eq!(identity.instance.as_deref(), Some("lease01abcd"));
+        assert_eq!(
+            identity.instance_name,
+            format!("fast-window-everything-{}-lease01abcd", expected_channel())
+        );
+    }
+
+    #[test]
+    fn blank_instance_keeps_default_identity() {
+        let identity = super::everything_identity_for(Some("   "));
+        assert_eq!(identity.instance, None);
+        assert_eq!(
+            identity.instance_name,
+            format!("fast-window-everything-{}", expected_channel())
+        );
     }
 }

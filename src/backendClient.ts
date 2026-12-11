@@ -1,6 +1,46 @@
 import { invoke } from '@tauri-apps/api/core'
 import type { BackendEndpoint } from './types'
 
+type EverythingDevEndpoint = {
+  url: string
+  token: string
+  dataDir: string
+}
+
+// Vite 在开发服务器注入 import.meta.env；显式声明避免依赖 vite/client 全局类型。
+const viteEnv = (import.meta as ImportMeta & { env?: { DEV?: boolean } }).env
+
+// 只有运行在 Tauri WebView 里时才允许调用 @tauri-apps/* 的原生能力；
+// 同一份页面在 Vite 浏览器开发模式下通过受控桥接端点连接隔离侧车。
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && typeof (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ === 'object'
+}
+
+function usesDevEndpointBridge(): boolean {
+  return Boolean(viteEnv?.DEV) && !isTauriRuntime()
+}
+
+// 读取 Vite 开发期只读桥接端点。仅限开发模式下的浏览器页面使用；
+// 正式构建与 Tauri 路径必须继续走 backend_endpoint 命令。
+export async function readEverythingDevEndpoint(): Promise<EverythingDevEndpoint> {
+  if (!usesDevEndpointBridge()) {
+    throw new Error('开发桥接端点仅在 Vite 开发模式下的浏览器环境可用')
+  }
+  const response = await fetch('/__everything_dev_endpoint', {
+    cache: 'no-store',
+    headers: { Accept: 'application/json' },
+  })
+  if (!response.ok) throw new Error(`读取开发桥接端点失败：HTTP ${response.status}`)
+  const payload = (await response.json()) as Partial<EverythingDevEndpoint>
+  const url = typeof payload.url === 'string' ? payload.url.trim() : ''
+  const token = typeof payload.token === 'string' ? payload.token.trim() : ''
+  const dataDir = typeof payload.dataDir === 'string' ? payload.dataDir.trim() : ''
+  if (!url.startsWith('ws://127.0.0.1:')) throw new Error('开发桥接端点 url 必须绑定 127.0.0.1')
+  if (!token) throw new Error('开发桥接端点 token 缺失')
+  if (!dataDir) throw new Error('开发桥接端点 dataDir 缺失')
+  return { url, token, dataDir }
+}
+
 type PendingRequest = {
   resolve: (value: unknown) => void
   reject: (error: Error) => void
@@ -38,6 +78,16 @@ function requestTimeoutMs(method: string, options?: RequestOptions) {
   const explicit = Number(options?.timeoutMs || 0)
   if (Number.isFinite(explicit) && explicit > 0) return explicit
   return REQUEST_TIMEOUTS_BY_METHOD[method] || DEFAULT_REQUEST_TIMEOUT_MS
+}
+
+function devEndpointBackend(endpoint: EverythingDevEndpoint): BackendEndpoint {
+  return {
+    mode: 'direct',
+    transport: 'local-websocket',
+    url: endpoint.url,
+    token: endpoint.token,
+    protocolVersion: 1,
+  }
 }
 
 function endpointUrlWithToken(endpoint: BackendEndpoint): string {
@@ -151,7 +201,9 @@ class EverythingDirectClient implements DirectClient {
   }
 
   private async connect(): Promise<void> {
-    const endpoint = await invoke<BackendEndpoint>('backend_endpoint')
+    const endpoint = usesDevEndpointBridge()
+      ? devEndpointBackend(await readEverythingDevEndpoint())
+      : await invoke<BackendEndpoint>('backend_endpoint')
     const ws = new WebSocket(endpointUrlWithToken(endpoint))
     this.ws = ws
     ws.addEventListener('message', event => this.handleMessage(event))
