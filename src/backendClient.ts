@@ -70,8 +70,31 @@ const REQUEST_TIMEOUTS_BY_METHOD: Record<string, number> = {
   'everything.runtime.restart': LONG_REQUEST_TIMEOUT_MS,
 }
 
+// 读取 message 与文本化异常值都可能遇到异常 getter 或无法转移的宿主对象；
+// 这里统一安全降级，保证任意抛出值都能得到稳定文本，绝不反噬错误处理路径。
+function safeErrorText(value: unknown): string {
+  if (!value) return ''
+  try {
+    return String(value)
+  } catch {
+    return ''
+  }
+}
+
+function readErrorMessage(error: unknown): unknown {
+  if (error === null || error === undefined) return undefined
+  try {
+    return (error as { message?: unknown }).message
+  } catch {
+    return undefined
+  }
+}
+
 export function errorMessage(error: unknown, fallback: string): string {
-  return String((error as { message?: string })?.message || error || fallback)
+  const fromMessage = safeErrorText(readErrorMessage(error))
+  if (fromMessage) return fromMessage
+  const fromError = safeErrorText(error)
+  return fromError || fallback
 }
 
 function requestTimeoutMs(method: string, options?: RequestOptions) {
