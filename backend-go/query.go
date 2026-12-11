@@ -83,7 +83,7 @@ func (svc *service) search(ctx context.Context, params json.RawMessage) (searchR
 		}
 		if isEverythingIPCNotFound(err.Error()) {
 			if startupErr := strings.TrimSpace(svc.getRuntimeStartupError()); startupErr != "" {
-				return searchResponse{}, fmt.Errorf("Everything runtime is not ready: %s (%v)", startupErr, err)
+				return searchResponse{}, fmt.Errorf("Everything runtime is not ready: %s (%w)", startupErr, err)
 			}
 		}
 		return searchResponse{}, fmt.Errorf("Everything search failed: %w", err)
@@ -105,7 +105,7 @@ func runEverythingSearchCSV(ctx context.Context, timeout time.Duration, esPath s
 		_ = os.Remove(csvPath)
 		return "", fmt.Errorf("close Everything search export failed: %w", err)
 	}
-	defer os.Remove(csvPath)
+	defer func() { _ = os.Remove(csvPath) }()
 
 	args := everythingSearchArgs(instance, query, limit, csvPath, scopePath)
 	if _, err := runCommandOutputContext(ctx, timeout, esPath, args...); err != nil {

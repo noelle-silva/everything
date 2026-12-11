@@ -30,7 +30,13 @@ type service struct {
 	accessMu            sync.RWMutex
 	clipboardMu         sync.Mutex
 	searchSem           chan struct{}
+	shutdownCh          chan struct{}
 	searchExec          func(ctx context.Context, timeout time.Duration, esPath, instance, query string, limit int, scopePath string) (string, error)
+}
+
+// requestShutdown 通知正在轮询等待的运行时探测立即退出。
+func (svc *service) requestShutdown() {
+	close(svc.shutdownCh)
 }
 
 type metaDoc struct {
@@ -68,6 +74,7 @@ func newService() (*service, error) {
 		identity:   identity,
 		serviceOps: windowsGlobalServiceOps{},
 		searchSem:  make(chan struct{}, maxConcurrentSearches),
+		shutdownCh: make(chan struct{}),
 	}
 	svc.accessServer = newAccessServer(svc)
 	return svc, nil

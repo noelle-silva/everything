@@ -33,7 +33,7 @@ type runtimeStatus struct {
 
 type globalServiceOps interface {
 	Exists(name string) (bool, error)
-	EnsureRunning(name string) error
+	EnsureRunning(name string, done <-chan struct{}) error
 	UsesExecutable(name, expectedExe string) (bool, error)
 }
 
@@ -43,8 +43,8 @@ func (windowsGlobalServiceOps) Exists(name string) (bool, error) {
 	return windowsServiceExists(name)
 }
 
-func (windowsGlobalServiceOps) EnsureRunning(name string) error {
-	return ensureWindowsServiceRunning(name)
+func (windowsGlobalServiceOps) EnsureRunning(name string, done <-chan struct{}) error {
+	return ensureWindowsServiceRunning(name, done)
 }
 
 func (windowsGlobalServiceOps) UsesExecutable(name, expectedExe string) (bool, error) {
@@ -93,7 +93,7 @@ func (svc *service) startRuntimeLocked() error {
 	if err := svc.writeRuntimeConfigLocked(setup); err != nil {
 		return err
 	}
-	if err := svc.serviceOps.EnsureRunning(svc.identity.ServiceName); err != nil {
+	if err := svc.serviceOps.EnsureRunning(svc.identity.ServiceName, svc.shutdownCh); err != nil {
 		return err
 	}
 	_ = svc.stopRuntimeLocked()
@@ -176,14 +176,32 @@ func (svc *service) waitRuntimeReadyLocked() error {
 		} else {
 			lastErr = err
 		}
-		if sleep := minDuration(runtimeProbeInterval, time.Until(deadline)); sleep > 0 {
-			time.Sleep(sleep)
+		if wait := minDuration(runtimeProbeInterval, time.Until(deadline)); wait > 0 {
+			if !waitRuntimeInterval(wait, svc.shutdownCh) {
+				return fmt.Errorf("Everything runtime startup canceled")
+			}
 		}
 	}
 	if lastErr != nil {
 		return fmt.Errorf("Everything runtime not ready: %w", lastErr)
 	}
 	return fmt.Errorf("Everything runtime not ready")
+}
+
+// waitRuntimeInterval 用可取消的计时器等待一个探测间隔，取代直接 time.Sleep。
+// done 被关闭时立即返回 false；计时器在等待结束后立刻 Stop。
+func waitRuntimeInterval(interval time.Duration, done <-chan struct{}) bool {
+	if interval <= 0 {
+		return true
+	}
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-done:
+		return false
+	}
 }
 
 func (svc *service) everythingVersionLocked(timeout time.Duration) (string, error) {
@@ -275,7 +293,7 @@ func (svc *service) installOrValidateGlobalServiceLocked() error {
 		if err := svc.writeRuntimeConfigLocked(svc.defaultSetupState()); err != nil {
 			return err
 		}
-		return svc.serviceOps.EnsureRunning(svc.identity.ServiceName)
+		return svc.serviceOps.EnsureRunning(svc.identity.ServiceName, svc.shutdownCh)
 	}
 	_ = svc.stopRuntimeLocked()
 	_, err = runCommandOutput(runtimeCommandTimeout, svc.runtimeEverythingExePath(),
@@ -288,7 +306,7 @@ func (svc *service) installOrValidateGlobalServiceLocked() error {
 	if err := svc.validateGlobalServiceLocked(); err != nil {
 		return err
 	}
-	return svc.serviceOps.EnsureRunning(svc.identity.ServiceName)
+	return svc.serviceOps.EnsureRunning(svc.identity.ServiceName, svc.shutdownCh)
 }
 
 func (svc *service) globalServiceConfiguredLocked() (bool, error) {
@@ -339,7 +357,7 @@ func windowsServiceUsesExecutable(name, expectedExe string) (bool, error) {
 	return serviceBinaryPathUsesExecutable(actual, expectedExe), nil
 }
 
-func ensureWindowsServiceRunning(name string) error {
+func ensureWindowsServiceRunning(name string, done <-chan struct{}) error {
 	running, err := windowsServiceRunning(name)
 	if err != nil {
 		return err
@@ -362,7 +380,9 @@ func ensureWindowsServiceRunning(name string) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("Windows service did not reach RUNNING state: %s", name)
 		}
-		time.Sleep(runtimeProbeInterval)
+		if !waitRuntimeInterval(runtimeProbeInterval, done) {
+			return fmt.Errorf("Windows service startup canceled: %s", name)
+		}
 	}
 }
 

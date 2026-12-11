@@ -433,11 +433,14 @@ func TestWebSocketHandleConnectionDispatchesConcurrently(t *testing.T) {
 	defer ts.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
+	if resp != nil && resp.Body != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
 
 	if err := conn.WriteJSON(requestFrame{ID: "req-slow", Type: "request", Method: "everything.search", Params: json.RawMessage(`{"query":"slow"}`)}); err != nil {
 		t.Fatal(err)
@@ -569,6 +572,7 @@ func testService(t *testing.T) *service {
 		identity:   identity,
 		serviceOps: fakeGlobalServiceOps{},
 		searchSem:  make(chan struct{}, maxConcurrentSearches),
+		shutdownCh: make(chan struct{}),
 	}
 	svc.accessServer = newAccessServer(svc)
 	return svc
@@ -577,7 +581,6 @@ func testService(t *testing.T) *service {
 type fakeGlobalServiceOps struct {
 	exists     bool
 	executable string
-	running    bool
 	err        error
 }
 
@@ -585,7 +588,7 @@ func (ops fakeGlobalServiceOps) Exists(string) (bool, error) {
 	return ops.exists, ops.err
 }
 
-func (ops fakeGlobalServiceOps) EnsureRunning(string) error {
+func (ops fakeGlobalServiceOps) EnsureRunning(string, <-chan struct{}) error {
 	return ops.err
 }
 
