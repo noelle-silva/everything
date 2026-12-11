@@ -13,6 +13,7 @@
 | [`verify-ui-light`](verify-ui-light/README.md) | `node .dev-tools/general-verification-tools/verify-ui-light/run.mjs` | 轻量快检档界面自动化验收：`eucli-inst` 托管 Go 侧车 + Vite，无头 `playwright-cli` 校验开发桥接、控制面持久化回环与 reload 后主界面就绪 |
 | [`verify-ui-property`](verify-ui-property/README.md) | `node .dev-tools/general-verification-tools/verify-ui-property/run.mjs` | 界面级随机属性探索：固定种子 Mulberry32 驱动无头 `playwright-cli` 连续多步安全交互，逐步校验异常归零、主界面稳定挂载与 reload 恢复，失败留存种子、轨迹、截图与复现命令 |
 | [`verify-desktop-silent`](verify-desktop-silent/README.md) | `node .dev-tools/general-verification-tools/verify-desktop-silent/run.mjs` | 完整静默实机档验收：租约内复制桌面应用并静默拉起真机 WebView2 CDP，硬核验 Win32 隐藏窗口、进程树清零、端口关闭与 Tauri 运行时 |
+| [`verify-testdata`](verify-testdata/README.md) | `node .dev-tools/general-verification-tools/verify-testdata/run.mjs` | 测试数据生成器端到端验收：真实 `eucli-inst` 租约与真实侧车 IPC 核验隔离实例、访问密钥与 setup 服务名，并用冻结异常样本反证错误路径与安全回收 |
 
 ## `eucli-run` 封装入口
 
@@ -21,9 +22,10 @@
 | 封装 | 串行动作 | 用途 |
 | --- | --- | --- |
 | `verify-static` | `atom-static-lint` → `atom-secret-scan` → `atom-version-check` → `atom-vendor-check` | 三语言静态检查、密钥扫描、版本一致性与 vendor 校验 |
-| `verify-unit` | `atom-test-build` → `atom-test-unit` → `atom-test-go` → `atom-test-rust` → `atom-test-property` → `atom-test-secret-scan` | 构建脚本单测、界面单测、Go 单测、Rust 单测、属性测试与密钥扫描单测 |
+| `verify-unit` | `atom-test-build` → `atom-test-unit` → `atom-test-go` → `atom-test-rust` → `atom-test-property` → `atom-test-secret-scan` → `atom-test-testdata` | 构建脚本单测、界面单测、Go 单测、Rust 单测、属性测试、密钥扫描单测与测试数据单测 |
 | `verify-ui-fast` | `atom-ui-light` → `atom-ui-property` | 轻量界面验收与界面级随机属性探索 |
 | `verify-fast` | `verify-static` → `atom-test-property` → `atom-ui-light` | 静态防线、属性测试与轻量界面验收的快速组合 |
+| `verify-all` | `verify-static` → `verify-unit` → `verify-ui-fast` → `atom-inst-testdata` → `atom-desktop-silent` | 顶层全量闭环：静态防线、全部单测、界面验收、测试数据端到端与静默实机验收 |
 
 属性测试相关动作：
 
@@ -34,6 +36,12 @@
 
 - `atom-secret-scan`：以仓根 `.gitleaks.toml` 依次执行 `dir`、`staged`、`git` 三种范围的静态密钥扫描（默认 `all`）；
 - `atom-test-secret-scan`：密钥扫描原子的参数解析、三级定位与真实 `gitleaks` 负向反证单测。
+
+测试数据相关动作：
+
+- `testdata-list`：列出测试数据生成器的预设与主题；
+- `atom-test-testdata`：测试数据生成器与端到端验收原子的 `node:test` 单测；
+- `atom-inst-testdata`：真实 `eucli-inst` 租约与真实侧车的端到端验收。
 
 在仓库根运行封装：
 
