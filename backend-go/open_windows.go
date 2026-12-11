@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os/exec"
 	"syscall"
@@ -154,7 +155,7 @@ func globalMemory(payload []byte) (uintptr, error) {
 		return 0, win32CallError("lock clipboard memory failed", callErr)
 	}
 	copy(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len(payload)), payload)
-	globalUnlock.Call(handle)
+	_, _, _ = globalUnlock.Call(handle)
 	return handle, nil
 }
 
@@ -167,7 +168,7 @@ func freeGlobalMemoryIfOwned(handle *uintptr) {
 }
 
 func freeGlobalMemory(handle uintptr) {
-	globalFree.Call(handle)
+	_, _, _ = globalFree.Call(handle)
 }
 
 func openSystemClipboard() error {
@@ -179,7 +180,7 @@ func openSystemClipboard() error {
 }
 
 func closeSystemClipboard() {
-	closeClipboard.Call()
+	_, _, _ = closeClipboard.Call()
 }
 
 func emptySystemClipboard() error {
@@ -199,10 +200,11 @@ func setSystemClipboardData(format uintptr, handle uintptr) error {
 }
 
 func win32CallError(message string, callErr error) error {
-	if errno, ok := callErr.(syscall.Errno); ok && errno == 0 {
+	var errno syscall.Errno
+	if errors.As(callErr, &errno) && errno == 0 {
 		return fmt.Errorf("%s", message)
 	}
-	return fmt.Errorf("%s: %v", message, callErr)
+	return fmt.Errorf("%s: %w", message, callErr)
 }
 
 func shellExecute(verb string, file string, parameters string, directory string, show int) error {
@@ -232,7 +234,7 @@ func shellExecute(verb string, file string, parameters string, directory string,
 		uintptr(show),
 	)
 	if result <= 32 {
-		return fmt.Errorf("open file failed: result=%d error=%v", result, callErr)
+		return fmt.Errorf("open file failed: result=%d error=%w", result, callErr)
 	}
 	return nil
 }

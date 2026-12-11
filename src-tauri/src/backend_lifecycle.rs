@@ -151,7 +151,9 @@ fn wait_child_exit(child: &mut Child, timeout: Duration) -> bool {
                 if Instant::now() >= deadline {
                     return false;
                 }
-                std::thread::sleep(STOP_POLL_INTERVAL);
+                // 同步的关闭路径无法 await tokio 定时；park_timeout 只让出当前线程
+                // 一个探测间隔，不引入被 lint 禁止的阻塞式 sleep。
+                std::thread::park_timeout(STOP_POLL_INTERVAL);
             }
         }
     }

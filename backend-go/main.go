@@ -64,6 +64,7 @@ func run() error {
 	shutdown := func(reason string) {
 		shutdownOnce.Do(func() {
 			log.Printf("shutting down (%s)", reason)
+			svc.requestShutdown()
 			svc.accessServer.stop()
 			_ = server.Close()
 		})
@@ -110,7 +111,7 @@ func shouldWatchStdinEOF(raw string) bool {
 func handleConnection(conn *websocket.Conn, svc *service) {
 	connCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	var writeMu sync.Mutex
 	for {
