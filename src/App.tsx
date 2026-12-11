@@ -16,9 +16,7 @@ import { SearchPage } from './pages/SearchPage'
 import { SettingsPage } from './pages/SettingsPage'
 import {
   DEFAULT_LAUNCH_INFO,
-  DEFAULT_SEARCH_LAYOUT,
   DEFAULT_SEARCH_LIMIT,
-  SEARCH_LAYOUTS,
   type AppPhase,
   type AppView,
   type DataDirStatus,
@@ -26,11 +24,18 @@ import {
   type FwLaunchInfo,
   type HealthInfo,
   type RuntimeStatus,
-  type SearchLayout,
   type SearchResponse,
   type SearchResult,
   type SetupInfo,
 } from './types'
+import {
+  normalizeSearchLayout,
+  normalizeSearchLimit,
+  nextSearchLayout,
+  SEARCH_LIMIT_MAX,
+  SEARCH_LIMIT_MIN,
+  SEARCH_LIMIT_STEP,
+} from './searchPreferences'
 import { UI_OPERATIONS, type UiOperation } from './uiOperations'
 
 type SafeTauriWindow = {
@@ -54,9 +59,6 @@ function getTauriWindowSafe(): SafeTauriWindow {
 const appWindow = getTauriWindowSafe()
 const SEARCH_LIMIT_STORAGE_KEY = 'everything.searchLimit'
 const SEARCH_LAYOUT_STORAGE_KEY = 'everything.searchLayout'
-const SEARCH_LIMIT_MIN = 20
-const SEARCH_LIMIT_MAX = 500
-const SEARCH_LIMIT_STEP = 20
 
 type FwRuntimeCommandPayload = {
   command?: string
@@ -68,29 +70,14 @@ type RunSearchOptions = {
   scopePathOverride?: string
 }
 
-function normalizeSearchLimit(value: number) {
-  if (!Number.isFinite(value)) return DEFAULT_SEARCH_LIMIT
-  const snapped = SEARCH_LIMIT_MIN + Math.round((value - SEARCH_LIMIT_MIN) / SEARCH_LIMIT_STEP) * SEARCH_LIMIT_STEP
-  return Math.min(SEARCH_LIMIT_MAX, Math.max(SEARCH_LIMIT_MIN, snapped))
-}
-
 function readStoredSearchLimit() {
   const raw = window.localStorage.getItem(SEARCH_LIMIT_STORAGE_KEY)
   if (!raw) return DEFAULT_SEARCH_LIMIT
   return normalizeSearchLimit(Number(raw))
 }
 
-function normalizeSearchLayout(value: string | null): SearchLayout {
-  return SEARCH_LAYOUTS.includes(value as SearchLayout) ? (value as SearchLayout) : DEFAULT_SEARCH_LAYOUT
-}
-
 function readStoredSearchLayout() {
   return normalizeSearchLayout(window.localStorage.getItem(SEARCH_LAYOUT_STORAGE_KEY))
-}
-
-function nextSearchLayout(current: SearchLayout) {
-  const index = SEARCH_LAYOUTS.indexOf(current)
-  return SEARCH_LAYOUTS[(index + 1) % SEARCH_LAYOUTS.length]
 }
 
 export function App() {
