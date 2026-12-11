@@ -28,6 +28,9 @@ const SCREENSHOT_FILE = 'verify-desktop-silent.png'
 const INNER_MARKER = '[verify-desktop-silent] PASS'
 const OUTER_RESULT_MARKER = '[verify-desktop-silent] OUTER PASS'
 const APP_PACKAGE_CANDIDATES = ['dist-app/v5-windows/package', 'dist-app/v5-windows-dev/package']
+// release 应用包派生 release 渠道实例名，dev 应用包派生 dev 渠道实例名；
+// 无论哪种渠道都必须带租约隔离后缀，绝不命中宿主机默认实例。
+const ISOLATED_INSTANCE_NAME_PATTERN = /^fast-window-everything-(?:dev|release)-/
 const POLL_INTERVAL_MS = 500
 const UI_READY_TIMEOUT_MS = 30_000
 
@@ -653,8 +656,12 @@ async function verifyRuntime(session, evidenceDir, dataDir, instance) {
   const instanceName = String(isolation.instanceName || '')
   assertCheck(instanceName.includes(instance), `侧车实例名未包含租约实例：${instanceName}`)
   assertCheck(
-    instanceName.startsWith('fast-window-everything-dev-'),
-    `侧车实例名未派生隔离前缀：${instanceName}`
+    ISOLATED_INSTANCE_NAME_PATTERN.test(instanceName),
+    `侧车实例名未派生 dev / release 渠道隔离前缀：${instanceName}`
+  )
+  assertCheck(
+    instanceName !== 'fast-window-everything-release' && instanceName !== 'fast-window-everything-dev',
+    `侧车实例名命中了宿主机默认实例：${instanceName}`
   )
   assertCheck(pathWithin(isolation.dataDir, dataDir), `侧车 dataDir 不在租约目录内：${isolation.dataDir}`)
 
