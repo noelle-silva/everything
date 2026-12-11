@@ -16,6 +16,7 @@
 
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -353,11 +354,33 @@ class RpcClient {
   }
 }
 
+// 每次都用独立连接读取端点：开发服务器的 keep-alive 空闲回收会与连接池复用
+// 产生偶发竞态，这里显式关闭复用，换取确定性。
+function httpGetJson(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const request = http.get(url, { agent: false, timeout: timeoutMs }, response => {
+      const chunks = []
+      response.on('data', chunk => chunks.push(chunk))
+      response.on('end', () => {
+        const status = response.statusCode || 0
+        const text = Buffer.concat(chunks).toString('utf8')
+        try {
+          resolve({ status, payload: JSON.parse(text) })
+        } catch {
+          reject(new ToolError(`开发桥接端点输出不是 JSON：${text.trim()}`))
+        }
+      })
+    })
+    request.on('timeout', () => request.destroy(new ToolError(`开发桥接端点请求超时（${timeoutMs}ms）`)))
+    request.on('error', error => reject(new ToolError(`开发桥接端点请求失败：${errorText(error)}`)))
+  })
+}
+
 async function checkControlPlaneRoundtrip(webPort, dataDir) {
   const endpointUrl = `http://127.0.0.1:${webPort}/__everything_dev_endpoint`
-  const response = await fetch(endpointUrl, { cache: 'no-store', signal: AbortSignal.timeout(RPC_TIMEOUT_MS) })
+  const response = await httpGetJson(endpointUrl, RPC_TIMEOUT_MS)
   assertCheck(response.status === 200, `开发桥接端点状态码 = ${response.status}，期望 200`)
-  const endpoint = await response.json()
+  const endpoint = response.payload
   assertCheck(
     typeof endpoint?.url === 'string' && endpoint.url.startsWith('ws://127.0.0.1:'),
     `开发桥接端点 url 非法：${endpoint?.url}`
