@@ -96,6 +96,65 @@ func TestIdentityForChannelSeparatesDevAndRelease(t *testing.T) {
 	}
 }
 
+func TestIdentityWithoutInstanceKeepsDefaultNames(t *testing.T) {
+	defaults, err := identityForChannel(channelDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, instance := range []string{"", "   ", "\t"} {
+		identity, err := identityForChannelWithInstance(channelDev, instance)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if identity != defaults {
+			t.Fatalf("empty instance %q must keep default identity: got=%+v want=%+v", instance, identity, defaults)
+		}
+	}
+}
+
+func TestIdentityWithInstanceDerivesIsolatedNames(t *testing.T) {
+	defaults, err := identityForChannel(channelDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := identityForChannelWithInstance(channelDev, " lease 01/ab:cd ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identity.InstanceName != "fast-window-everything-dev-lease01abcd" {
+		t.Fatalf("instance name = %q", identity.InstanceName)
+	}
+	if identity.ServiceName != "Everything (fast-window-everything-dev-lease01abcd)" {
+		t.Fatalf("service name = %q", identity.ServiceName)
+	}
+	if identity.SetupFile != "everything-dev-lease01abcd-global-setup.json" {
+		t.Fatalf("setup file = %q", identity.SetupFile)
+	}
+	if identity.RuntimeDirName != "everything-runtime-dev-lease01abcd" {
+		t.Fatalf("runtime dir = %q", identity.RuntimeDirName)
+	}
+	if identity.AccessFile != "everything-access-dev-lease01abcd.json" {
+		t.Fatalf("access file = %q", identity.AccessFile)
+	}
+	if identity.InstanceName == defaults.InstanceName || identity.ServiceName == defaults.ServiceName ||
+		identity.SetupFile == defaults.SetupFile || identity.RuntimeDirName == defaults.RuntimeDirName ||
+		identity.AccessFile == defaults.AccessFile {
+		t.Fatalf("isolated identity must not share any default system root: isolated=%+v defaults=%+v", identity, defaults)
+	}
+}
+
+func TestIdentityFromEnvironmentUsesInstanceOverride(t *testing.T) {
+	t.Setenv("FW_EVERYTHING_CHANNEL", channelDev)
+	t.Setenv("FW_EVERYTHING_INSTANCE", "everything-lease")
+	identity, err := identityFromEnvironment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identity.InstanceName != "fast-window-everything-dev-everything-lease" {
+		t.Fatalf("environment instance override not applied: %+v", identity)
+	}
+}
+
 func TestSetupInfoExposesOnlyGlobalMode(t *testing.T) {
 	svc := testService(t)
 	info, err := svc.setupInfoLocked()

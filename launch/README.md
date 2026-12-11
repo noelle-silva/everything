@@ -26,4 +26,27 @@
 - `pnpm run dev`（vite 配置）与 `pnpm run tauri:dev` 都按 `devServerPort` 对齐前端开发服务器端口。
 - 正式发版包从不包含这份文件。
 
+## eucli-inst 隔离托管
+
+两份声明式清单把本 App 交给 `eucli-inst` 托管，端口、目录与实例名全部由租约动态分配，运行数据只落在租约临时目录，不触碰宿主机默认实例：
+
+| 清单 | 用途 | 拉起内容 |
+|---|---|---|
+| `eucli-inst.toml` | 轻量快检档 | `scripts/dev-web-harness.mjs`：Go 侧车 + Vite 开发服务器，供 [`verify-ui-light`](../.dev-tools/general-verification-tools/verify-ui-light/README.md) 无头浏览器验收 |
+| `eucli-inst-desktop.toml` | 完整静默实机档 | `scripts/launch-desktop-silent.mjs`：租约内复制一份桌面应用，静默拉起真机 WebView2 与 CDP，供 [`verify-desktop-silent`](../.dev-tools/general-verification-tools/verify-desktop-silent/README.md) 硬验收 |
+
+清单模板变量：
+
+- `{{port.web}}` / `{{port.cdp}}`：租约分配的命名端口；
+- `{{dir.data}}` / `{{dir.temp}}` / `{{dir.logs}}` / `{{dir.user_data}}` / `{{dir.evidence}}`：租约隔离目录；
+- `{{instance}}`：租约唯一实例名，用于派生隔离的 Everything 实例标识；
+- `{{var.backend_exe}}` / `{{var.app_dir}}`：由验收脚本通过 `--var` 注入的侧车与应用包路径。
+
+两份清单都声明 `[protect] paths = ["data"]` 与 `git_clean = true`，启动前后比对受保护目录与 Git 工作区，任何越权改写都会以零污染违规失败。离线校验：
+
+```text
+eucli-inst validate --manifest launch/eucli-inst.toml
+eucli-inst validate --manifest launch/eucli-inst-desktop.toml
+```
+
 <!-- edm-dep: launch/launch.example.json @ 3d15a985702b -->

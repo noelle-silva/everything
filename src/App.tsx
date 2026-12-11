@@ -2,7 +2,13 @@ import * as React from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { createDirectClient, errorMessage, type DirectClient } from './backendClient'
+import {
+  createDirectClient,
+  errorMessage,
+  isTauriRuntime,
+  readEverythingDevEndpoint,
+  type DirectClient,
+} from './backendClient'
 import { OperationBanner } from './components/OperationBanner'
 import { SetupConsentDialog } from './components/SetupConsentDialog'
 import { TopBar } from './components/TopBar'
@@ -27,7 +33,25 @@ import {
 } from './types'
 import { UI_OPERATIONS, type UiOperation } from './uiOperations'
 
-const appWindow = getCurrentWindow()
+type SafeTauriWindow = {
+  startDragging: () => Promise<void>
+  minimize: () => Promise<void>
+  toggleMaximize: () => Promise<void>
+}
+
+// 浏览器开发模式下不存在 Tauri 窗口对象：所有窗口动作安全降级为空操作。
+function getTauriWindowSafe(): SafeTauriWindow {
+  if (!isTauriRuntime()) {
+    return {
+      startDragging: () => Promise.resolve(),
+      minimize: () => Promise.resolve(),
+      toggleMaximize: () => Promise.resolve(),
+    }
+  }
+  return getCurrentWindow()
+}
+
+const appWindow = getTauriWindowSafe()
 const SEARCH_LIMIT_STORAGE_KEY = 'everything.searchLimit'
 const SEARCH_LAYOUT_STORAGE_KEY = 'everything.searchLayout'
 const SEARCH_LIMIT_MIN = 20
@@ -99,11 +123,18 @@ export function App() {
   const markAppReady = React.useCallback(() => {
     if (readyRef.current) return
     readyRef.current = true
+    if (!isTauriRuntime()) return
     void invoke('app_ready').catch(() => {})
   }, [])
 
   const refreshStatus = React.useCallback(async () => {
-    const next = await invoke<DataDirStatus>('data_dir_status').catch(() => null)
+    let next: DataDirStatus | null = null
+    if (isTauriRuntime()) {
+      next = await invoke<DataDirStatus>('data_dir_status').catch(() => null)
+    } else {
+      const endpoint = await readEverythingDevEndpoint().catch(() => null)
+      next = endpoint ? { dataDir: endpoint.dataDir, defaultDataDir: endpoint.dataDir, writable: true } : null
+    }
     setStatus(next)
     return next
   }, [])
@@ -177,10 +208,16 @@ export function App() {
   React.useEffect(() => {
     let cancelled = false
     void (async () => {
-      const [nextLaunchInfo, nextInitialCommand] = await Promise.all([
-        invoke<FwLaunchInfo>('fw_launch_info').catch(() => DEFAULT_LAUNCH_INFO),
-        invoke<string | null>('fw_initial_command').catch(() => null),
-      ])
+      let nextLaunchInfo: FwLaunchInfo = DEFAULT_LAUNCH_INFO
+      let nextInitialCommand: string | null = null
+      if (isTauriRuntime()) {
+        const [launchInfo, initialCommand] = await Promise.all([
+          invoke<FwLaunchInfo>('fw_launch_info').catch(() => DEFAULT_LAUNCH_INFO),
+          invoke<string | null>('fw_initial_command').catch(() => null),
+        ])
+        nextLaunchInfo = launchInfo
+        nextInitialCommand = initialCommand
+      }
       if (cancelled) return
       setLaunchInfo(nextLaunchInfo)
       setInitialCommand(nextInitialCommand)
@@ -264,6 +301,7 @@ export function App() {
   }, [runSearch])
 
   React.useEffect(() => {
+    if (!isTauriRuntime()) return
     let unlisten: (() => void) | null = null
     let cancelled = false
     void listen<FwRuntimeCommandPayload>('fw-app-command', event => {
@@ -401,6 +439,11 @@ export function App() {
     }
   }, [])
 
+  const hideToTray = React.useCallback(async () => {
+    if (!isTauriRuntime()) return
+    await invoke('hide_to_tray')
+  }, [])
+
   return (
     <main className="everything-app">
       <TopBar
@@ -422,7 +465,7 @@ export function App() {
         standalone={launchInfo.standalone}
         onMinimize={() => appWindow.minimize()}
         onToggleMaximize={() => appWindow.toggleMaximize()}
-        onCloseToTray={() => invoke('hide_to_tray')}
+        onCloseToTray={hideToTray}
       />
 
       <div className="everything-main">
