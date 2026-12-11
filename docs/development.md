@@ -28,5 +28,5 @@ pnpm test
 pnpm run smoke:runtime:dev
 ```
 
-<!-- edm-dep: package.json @ 56b503e7b202 -->
+<!-- edm-dep: package.json @ 7da8e3efe560 -->
 <!-- edm-dep: fw-app.json @ 92634ecd6e99 -->
